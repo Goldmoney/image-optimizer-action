@@ -1,0 +1,60 @@
+# imgopt — perceptual image optimizer (spike)
+
+Instead of a fixed encoder quality, `imgopt` searches per image for the
+**smallest file whose SSIMULACRA2 score meets a target**, measured at the size
+the image is actually displayed (`@2x`/`@3x` assets are scored after a
+linear-light downscale by their DPR, with a full-resolution floor as a safety
+net).
+
+Status: **Phase 1 spike** — core search + codecs + benchmark harness. The
+GitHub Action wrapper, manifest, GIF and config file come next.
+
+## Pipeline per file
+
+1. Decode → 8-bit sRGB RGBA.
+2. Build a reference: linear RGB (composited on black *and* white when the
+   image has alpha), plus the 1/DPR area-downscaled version.
+3. Candidates in the *same format* (paths in code don't change):
+   | format | lossless candidate | lossy search knob |
+   |---|---|---|
+   | JPEG | – | jpegli quality (progressive, optimized Huffman) |
+   | PNG | oxipng | libimagequant quality, with and without dithering (skipped if ≤256 colors or < 64×64) |
+   | WebP | lossless WebP, only if the source is VP8L | libwebp quality (`method 5`, sharp YUV) |
+   | AVIF | – | libavif+aom quality, `tune=iq`, 4:4:4 |
+4. Search: secant/bisection on the constraint margin
+   `min(eff − target, full − floor, …)`, ≤ 8 encodes, keeps the smallest
+   encode that was actually scored and passed.
+5. Keep the original unless the best candidate saves ≥ `--min-savings-pct`.
+
+## Usage
+
+```sh
+. ./dev-env.sh            # local spike only: links a no-nasm libaom build
+cargo build --release
+./target/release/imgopt optimize img/*.jpg --target 80            # dry run
+./target/release/imgopt optimize img/*.jpg --out-dir /tmp/out     # write copies
+./target/release/imgopt score original.png candidate.jpg --dpr 2
+./target/release/imgopt bench corpus --targets 70,75,80,85,90 --out bench.jsonl
+python3 -I scripts/analyze.py bench.jsonl
+```
+
+### Benchmark corpus from a repo that ran calibre/image-actions
+
+```sh
+# originals = the blob a human committed before the first Calibre pass
+# (re-optimization chains are followed back); also extracts Calibre's
+# first-pass and final outputs. Works on blobless partial clones by
+# batch-fetching only the sampled blobs.
+python3 -I scripts/extract_calibre_corpus.py ../your-site corpus --per-format 40
+./target/release/imgopt bench corpus/original --targets 75,80,85,90 \
+  --baseline calibre_1=corpus/calibre_1 --baseline calibre_final=corpus/calibre_final \
+  --match-baseline calibre_1 --out bench-originals.jsonl
+python3 -I scripts/analyze.py bench-originals.jsonl corpus/manifest.json
+```
+
+## Licensing note
+
+`imagequant` (libimagequant) is GPL-3.0-or-later. Everything else linked is
+permissive (jpegli BSD-3, libwebp BSD-3, libavif BSD-2, libaom BSD-2,
+oxipng MIT, ssimulacra2 BSD-2, butteraugli BSD-3). Shipping a permissive
+action means running `pngquant` as a separate binary instead of linking.

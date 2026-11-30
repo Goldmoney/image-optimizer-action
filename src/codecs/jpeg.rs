@@ -1,0 +1,36 @@
+use super::LossyCodec;
+use crate::pixels::Pixels;
+use anyhow::{Result, anyhow};
+
+/// libjxl's jpegli (BSD-3) via the `jpegli` crate: progressive, optimized
+/// Huffman, adaptive quantization. Output is a baseline-compatible JPEG.
+pub struct Jpegli;
+
+impl LossyCodec for Jpegli {
+    fn name(&self) -> &'static str {
+        "jpegli"
+    }
+    fn range(&self) -> (f32, f32) {
+        (10.0, 100.0)
+    }
+    fn start(&self) -> f32 {
+        80.0
+    }
+    fn encode(&self, img: &Pixels, q: f32) -> Result<Vec<u8>> {
+        // JPEG has no alpha; callers only send opaque images here.
+        let rgb: Vec<u8> = img.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let (w, h) = (img.width, img.height);
+        std::panic::catch_unwind(|| -> std::io::Result<Vec<u8>> {
+            let mut c = jpegli::Compress::new(jpegli::ColorSpace::JCS_RGB);
+            c.set_size(w, h);
+            c.set_quality(q);
+            c.set_progressive_mode();
+            c.set_optimize_coding(true);
+            let mut s = c.start_compress(Vec::new())?;
+            s.write_scanlines(&rgb)?;
+            s.finish()
+        })
+        .map_err(|_| anyhow!("jpegli panicked"))?
+        .map_err(Into::into)
+    }
+}

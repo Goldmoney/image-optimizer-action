@@ -1,0 +1,388 @@
+mod codecs;
+mod crops;
+mod metric;
+mod pixels;
+mod search;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use metric::{Reference, Scores};
+use pixels::{Format, Pixels};
+use rayon::prelude::*;
+use search::{Constraints, Probe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Parser)]
+#[command(name = "imgopt", about = "Perceptually-targeted image optimizer (spike)")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(clap::Args, Clone)]
+struct Opts {
+    /// SSIMULACRA2 target at effective display scale.
+    #[arg(long, default_value_t = 80.0)]
+    target: f64,
+    /// Minimum full-resolution SSIMULACRA2 (only used when DPR > 1).
+    #[arg(long, default_value_t = 60.0)]
+    full_res_floor: f64,
+    /// Device pixel ratio; default: from @2x/@3x filename suffix, else 1.
+    #[arg(long)]
+    dpr: Option<f32>,
+    /// Also require Butteraugli max-norm ≤ this (at effective scale).
+    #[arg(long)]
+    butteraugli_max: Option<f64>,
+    /// Keep the original unless we save at least this many percent.
+    #[arg(long, default_value_t = 5.0)]
+    min_savings_pct: f64,
+    #[arg(long, default_value_t = 8)]
+    max_iters: usize,
+    /// libaom speed (0 slowest/best .. 9 fastest).
+    #[arg(long, default_value_t = 6)]
+    avif_speed: i32,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Score a distorted image against an original.
+    Score {
+        original: PathBuf,
+        distorted: PathBuf,
+        #[arg(long, default_value_t = 1.0)]
+        dpr: f32,
+        #[arg(long)]
+        butteraugli: bool,
+    },
+    /// Optimize files; dry run unless --out-dir is given.
+    Optimize {
+        files: Vec<PathBuf>,
+        #[command(flatten)]
+        opts: Opts,
+        /// Write optimized files here (mirroring file names). Originals are never touched.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export pixel-exact crops (worst region of the guide variant) for visual comparison.
+    Crops {
+        #[arg(long)]
+        original: PathBuf,
+        /// LABEL=PATH, repeatable.
+        #[arg(long = "variant")]
+        variants: Vec<String>,
+        /// Variant whose difference from the original picks the crop.
+        #[arg(long)]
+        guide: String,
+        /// Crop size in CSS pixels (image pixels = CSS × DPR).
+        #[arg(long, default_value_t = 360)]
+        css_width: usize,
+        #[arg(long, default_value_t = 240)]
+        css_height: usize,
+        #[arg(long)]
+        dpr: Option<f32>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run the search over a corpus for several targets and compare with
+    /// calibre/image-actions fixed-quality defaults.
+    Bench {
+        dir: PathBuf,
+        #[arg(long, value_delimiter = ',', default_value = "70,75,80,85,90")]
+        targets: Vec<f64>,
+        #[command(flatten)]
+        opts: Opts,
+        /// JSONL output, one row per (file, target).
+        #[arg(long, default_value = "bench.jsonl")]
+        out: PathBuf,
+        /// Real third-party outputs to compare against, as NAME=DIR. DIR must
+        /// mirror the corpus layout (same relative paths). Repeatable.
+        /// Without it, calibre defaults are emulated with our encoders.
+        #[arg(long = "baseline")]
+        baselines: Vec<String>,
+        /// Also run one search per file whose target is the effective score
+        /// this baseline achieved (bytes at equal quality).
+        #[arg(long)]
+        match_baseline: Option<String>,
+    },
+}
+
+#[derive(serde::Serialize, Clone)]
+struct CandidateReport {
+    codec: &'static str,
+    probes: Vec<Probe>,
+    best_q: Option<f32>,
+    best_bytes: Option<usize>,
+    millis: u128,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct FileReport {
+    path: String,
+    format: Format,
+    width: usize,
+    height: usize,
+    dpr: f32,
+    constraints: Constraints,
+    orig_bytes: usize,
+    /// Winner (None → keep original).
+    chosen: Option<Chosen>,
+    candidates: Vec<CandidateReport>,
+    millis: u128,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct Chosen {
+    codec: &'static str,
+    q: Option<f32>,
+    bytes: usize,
+    savings_pct: f64,
+    scores: Scores,
+}
+
+fn dpr_from_name(p: &Path) -> f32 {
+    // Matches `name@2x.png`, and also bundler-hashed `name@2x-BWxbY6T8.png`.
+    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let Some(i) = name.rfind('@') else { return 1.0 };
+    let rest = &name[i + 1..];
+    let Some(x) = rest.find('x') else { return 1.0 };
+    let after_ok = rest[x + 1..].chars().next().is_none_or(|c| matches!(c, '.' | '-' | '_'));
+    match rest[..x].parse::<f32>() {
+        Ok(v) if after_ok && (1.0..=4.0).contains(&v) => v,
+        _ => 1.0,
+    }
+}
+
+fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Option<Vec<u8>>)> {
+    let t0 = std::time::Instant::now();
+    let (px, fmt, orig) = Pixels::load(path)?;
+    if fmt == Format::Gif {
+        bail!("GIF is not covered by the spike");
+    }
+    let dpr = opts.dpr.unwrap_or_else(|| dpr_from_name(path));
+    let c = Constraints {
+        target,
+        full_res_floor: opts.full_res_floor,
+        butteraugli_max: opts.butteraugli_max,
+    };
+    let reference = Reference::new(&px, dpr, opts.butteraugli_max.is_some())?;
+
+    let mut candidates = Vec::new();
+    // (codec, q, bytes, scores)
+    let mut pool: Vec<(&'static str, Option<f32>, Vec<u8>, Scores)> = Vec::new();
+
+    if let Some(r) = codecs::lossless(fmt, &px, &orig) {
+        let data = r?;
+        let s = Scores { eff: 100.0, full: 100.0, butteraugli: Some(0.0) };
+        candidates.push(CandidateReport {
+            codec: "lossless",
+            probes: vec![],
+            best_q: None,
+            best_bytes: Some(data.len()),
+            millis: 0,
+        });
+        pool.push(("lossless", None, data, s));
+    }
+    for codec in codecs::lossy_for(fmt, &px, opts.avif_speed) {
+        let o = search::search(codec.as_ref(), &px, &reference, &c, opts.max_iters)?;
+        let (best_q, best_bytes) = match &o.best {
+            Some((i, d)) => (Some(o.probes[*i].q), Some(d.len())),
+            None => (None, None),
+        };
+        if let Some((i, d)) = o.best {
+            pool.push((o.codec, Some(o.probes[i].q), d, o.probes[i].scores));
+        }
+        candidates.push(CandidateReport { codec: o.codec, probes: o.probes, best_q, best_bytes, millis: o.millis });
+    }
+
+    pool.sort_by_key(|(_, _, d, _)| d.len());
+    let mut out = None;
+    let chosen = pool.into_iter().next().and_then(|(codec, q, data, scores)| {
+        let savings_pct = 100.0 * (1.0 - data.len() as f64 / orig.len() as f64);
+        (savings_pct >= opts.min_savings_pct).then(|| {
+            let ch = Chosen { codec, q, bytes: data.len(), savings_pct, scores };
+            out = Some(data);
+            ch
+        })
+    });
+    Ok((
+        FileReport {
+            path: path.display().to_string(),
+            format: fmt,
+            width: px.width,
+            height: px.height,
+            dpr,
+            constraints: c,
+            orig_bytes: orig.len(),
+            chosen,
+            candidates,
+            millis: t0.elapsed().as_millis(),
+        },
+        out,
+    ))
+}
+
+fn collect_images(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            collect_images(&p, out)?;
+        } else if matches!(
+            p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+            Some("jpg" | "jpeg" | "png" | "webp" | "avif")
+        ) {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct BenchRow {
+    target: f64,
+    /// Set when `target` was taken from this baseline's score.
+    matched: Option<String>,
+    report: FileReport,
+    baselines: Vec<Baseline>,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct Baseline {
+    name: String,
+    bytes: usize,
+    scores: Scores,
+}
+
+/// Score third-party outputs (or, with no dirs, our emulation of calibre's
+/// fixed-quality defaults) against the original.
+fn baselines(path: &Path, rel: &Path, dirs: &[(String, PathBuf)], opts: &Opts) -> Result<Vec<Baseline>> {
+    let (px, fmt, _) = Pixels::load(path)?;
+    let dpr = opts.dpr.unwrap_or_else(|| dpr_from_name(path));
+    let r = Reference::new(&px, dpr, opts.butteraugli_max.is_some())?;
+    let mut out = Vec::new();
+    if dirs.is_empty() {
+        if let Some((codec, q)) = codecs::calibre_baseline(fmt, &px, opts.avif_speed) {
+            let (data, scores, _, _) = search::evaluate(codec.as_ref(), &px, &r, q, None)?;
+            out.push(Baseline { name: format!("emulated-calibre({} q{q})", codec.name()), bytes: data.len(), scores });
+        }
+    }
+    for (name, dir) in dirs {
+        let (b, _, data) = Pixels::load(&dir.join(rel))?;
+        out.push(Baseline { name: name.clone(), bytes: data.len(), scores: r.score(&b, None)? });
+    }
+    Ok(out)
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Score { original, distorted, dpr, butteraugli } => {
+            let (a, _, _) = Pixels::load(&original)?;
+            let (b, _, _) = Pixels::load(&distorted)?;
+            let s = Reference::new(&a, dpr, butteraugli)?.score(&b, None)?;
+            println!("{}", serde_json::to_string_pretty(&s)?);
+        }
+        Cmd::Crops { original, variants, guide, css_width, css_height, dpr, out } => {
+            let vs: Vec<(String, PathBuf)> = variants
+                .iter()
+                .map(|s| match s.split_once('=') {
+                    Some((l, p)) => Ok((l.to_string(), PathBuf::from(p))),
+                    None => bail!("--variant expects LABEL=PATH"),
+                })
+                .collect::<Result<_>>()?;
+            let dpr = dpr.unwrap_or_else(|| dpr_from_name(&original));
+            crops::run(&original, &vs, &guide, css_width, css_height, dpr, &out)?;
+        }
+        Cmd::Optimize { files, opts, out_dir, json } => {
+            let results: Vec<_> = files.par_iter().map(|f| (f, optimize_one(f, &opts, opts.target))).collect();
+            for (f, r) in results {
+                match r {
+                    Err(e) => eprintln!("{}: skipped: {e:#}", f.display()),
+                    Ok((rep, data)) => {
+                        if json {
+                            println!("{}", serde_json::to_string(&rep)?);
+                        } else {
+                            print_report(&rep);
+                        }
+                        if let (Some(dir), Some(data)) = (&out_dir, data) {
+                            std::fs::create_dir_all(dir)?;
+                            std::fs::write(dir.join(f.file_name().unwrap()), data)?;
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Bench { dir, targets, opts, out, baselines: bl, match_baseline } => {
+            let dirs: Vec<(String, PathBuf)> = bl
+                .iter()
+                .map(|s| match s.split_once('=') {
+                    Some((n, d)) => Ok((n.to_string(), PathBuf::from(d))),
+                    None => bail!("--baseline expects NAME=DIR, got {s}"),
+                })
+                .collect::<Result<_>>()?;
+            let mut files = Vec::new();
+            collect_images(&dir, &mut files)?;
+            files.sort();
+            let total = files.len();
+            let done = AtomicUsize::new(0);
+            let rows: Vec<BenchRow> = files
+                .par_iter()
+                .flat_map_iter(|f| {
+                    let rel = f.strip_prefix(&dir).unwrap_or(f);
+                    let base = baselines(f, rel, &dirs, &opts).unwrap_or_else(|e| {
+                        eprintln!("{}: baseline failed: {e:#}", f.display());
+                        vec![]
+                    });
+                    let mut jobs: Vec<(f64, Option<String>)> = targets.iter().map(|&t| (t, None)).collect();
+                    if let Some(m) = &match_baseline
+                        && let Some(b) = base.iter().find(|b| &b.name == m)
+                    {
+                        jobs.push((b.scores.eff.clamp(30.0, 99.0), Some(m.clone())));
+                    }
+                    let rows: Vec<BenchRow> = jobs
+                        .into_iter()
+                        .filter_map(|(t, matched)| match optimize_one(f, &opts, t) {
+                            Ok((report, _)) => Some(BenchRow { target: t, matched, report, baselines: base.clone() }),
+                            Err(e) => {
+                                eprintln!("{}: {e:#}", f.display());
+                                None
+                            }
+                        })
+                        .collect();
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    eprintln!("[{n}/{total}] {}", f.display());
+                    rows
+                })
+                .collect();
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&out)?);
+            for r in &rows {
+                use std::io::Write;
+                writeln!(w, "{}", serde_json::to_string(r)?)?;
+            }
+            eprintln!("wrote {} rows to {}", rows.len(), out.display());
+        }
+    }
+    Ok(())
+}
+
+fn print_report(r: &FileReport) {
+    let kb = |b: usize| b as f64 / 1024.0;
+    match &r.chosen {
+        Some(c) => println!(
+            "{}  {:.1}KB → {:.1}KB (−{:.1}%)  {} q={}  ssim2 eff={:.1} full={:.1}{}  dpr={}  {}ms",
+            r.path,
+            kb(r.orig_bytes),
+            kb(c.bytes),
+            c.savings_pct,
+            c.codec,
+            c.q.map_or("-".into(), |q| format!("{q}")),
+            c.scores.eff,
+            c.scores.full,
+            c.scores.butteraugli.map_or(String::new(), |b| format!(" ba={b:.2}")),
+            r.dpr,
+            r.millis
+        ),
+        None => println!("{}  {:.1}KB  kept original  {}ms", r.path, kb(r.orig_bytes), r.millis),
+    }
+}
