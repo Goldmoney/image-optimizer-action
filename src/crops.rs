@@ -36,7 +36,7 @@ fn crop(px: &Pixels, x: usize, y: usize, w: usize, h: usize) -> Pixels {
         let s = (row * px.width + x) * 4;
         rgba.extend_from_slice(&px.rgba[s..s + w * 4]);
     }
-    Pixels { width: w, height: h, rgba }
+    Pixels::new(w, h, rgba)
 }
 
 /// Window (w×h) with the largest summed |Δ| between a and b, on a 4px grid.
@@ -79,7 +79,7 @@ fn thumbnail(px: &Pixels, max_w: usize) -> (Pixels, f32) {
         (s * 255.0 + 0.5) as u8
     };
     let rgba = lin.iter().flat_map(|p| [enc(p[0]), enc(p[1]), enc(p[2]), 255]).collect();
-    (Pixels { width: ow, height: oh, rgba }, scale)
+    (Pixels::new(ow, oh, rgba), scale)
 }
 
 pub fn run(
@@ -92,8 +92,9 @@ pub fn run(
     out: &Path,
 ) -> Result<()> {
     std::fs::create_dir_all(out)?;
-    let (orig, _, orig_data) = Pixels::load(original)?;
-    let reference = Reference::new(&orig, dpr, false)?;
+    let src = crate::pixels::Source::load(original)?;
+    let (orig, orig_data) = (&src.pixels, &src.data);
+    let reference = Reference::new(orig, dpr, false, src.meta.icc.as_deref())?;
     let loaded: Vec<(String, Pixels, usize)> = variants
         .iter()
         .map(|(l, p)| {
@@ -108,16 +109,16 @@ pub fn run(
     let w = ((css_w as f32 * dpr) as usize).min(orig.width);
     let h = ((css_h as f32 * dpr) as usize).min(orig.height);
     let g = loaded.iter().find(|v| v.0 == guide).map(|v| &v.1).unwrap_or(&loaded[0].1);
-    let (x, y) = worst_window(&orig, g, w, h);
+    let (x, y) = worst_window(orig, g, w, h);
 
     let save = |name: &str, px: &Pixels| -> Result<String> {
-        std::fs::write(out.join(name), webp::encode_lossless(px)?)?;
+        std::fs::write(out.join(name), webp::encode_lossless(px, &Default::default())?)?;
         Ok(name.to_string())
     };
-    let original_crop = save("original.webp", &crop(&orig, x, y, w, h))?;
-    let (th, scale) = thumbnail(&orig, 640);
+    let original_crop = save("original.webp", &crop(orig, x, y, w, h))?;
+    let (th, scale) = thumbnail(orig, 640);
     let thumb = format!("thumb.webp");
-    std::fs::write(out.join(&thumb), crate::codecs::LossyCodec::encode(&webp::WebpLossy, &th, 82.0)?)?;
+    std::fs::write(out.join(&thumb), crate::codecs::LossyCodec::encode(&webp::WebpLossy, &th, 82.0, &Default::default())?)?;
 
     let mut metas = Vec::new();
     for (label, px, bytes) in &loaded {

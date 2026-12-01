@@ -1,4 +1,5 @@
 use super::LossyCodec;
+use crate::meta::{self, Metadata};
 use crate::pixels::Pixels;
 use anyhow::{Result, bail};
 use libavif_sys as a;
@@ -37,7 +38,7 @@ impl LossyCodec for Avif {
     fn start(&self) -> f32 {
         65.0
     }
-    fn encode(&self, img: &Pixels, q: f32) -> Result<Vec<u8>> {
+    fn encode(&self, img: &Pixels, q: f32, meta: &Metadata) -> Result<Vec<u8>> {
         unsafe {
             let image = Guard(
                 a::avifImageCreate(img.width as u32, img.height as u32, 8, a::AVIF_PIXEL_FORMAT_YUV444),
@@ -49,6 +50,20 @@ impl LossyCodec for Avif {
             rgb.pixels = img.rgba.as_ptr() as *mut u8;
             rgb.rowBytes = (img.width * 4) as u32;
             check(a::avifImageRGBToYUV(image.0, &rgb), "RGBToYUV")?;
+            if let Some(icc) = &meta.icc {
+                check(a::avifImageSetProfileICC(image.0, icc.as_ptr(), icc.len()), "set ICC")?;
+            }
+            // Orientation goes into irot/imir boxes (what AVIF viewers honor).
+            let (irot, angle, imir, axis) = meta::orientation_to_irot_imir(meta.orientation);
+            let im = &mut *image.0;
+            if irot {
+                im.transformFlags |= a::AVIF_TRANSFORM_IROT as u32;
+                im.irot.angle = angle;
+            }
+            if imir {
+                im.transformFlags |= a::AVIF_TRANSFORM_IMIR as u32;
+                im.imir.axis = axis;
+            }
 
             let enc = Guard(a::avifEncoderCreate(), a::avifEncoderDestroy);
             let e = &mut *enc.0;
@@ -70,6 +85,28 @@ impl LossyCodec for Avif {
             a::avifRWDataFree(&mut out);
             Ok(v)
         }
+    }
+}
+
+/// ICC, orientation (from irot/imir) and animation flag of an AVIF file.
+pub fn metadata(data: &[u8]) -> Result<Metadata> {
+    unsafe {
+        let dec = Guard(a::avifDecoderCreate(), a::avifDecoderDestroy);
+        (*dec.0).codecChoice = a::AVIF_CODEC_CHOICE_AOM;
+        check(a::avifDecoderSetIOMemory(dec.0, data.as_ptr(), data.len()), "avif io")?;
+        check(a::avifDecoderParse(dec.0), "avif parse")?;
+        let d = &*dec.0;
+        let im = &*d.image;
+        let icc = (im.icc.size > 0).then(|| std::slice::from_raw_parts(im.icc.data, im.icc.size).to_vec());
+        let flags = im.transformFlags as u32;
+        let irot = (flags & a::AVIF_TRANSFORM_IROT as u32 != 0).then_some(im.irot.angle);
+        let imir = (flags & a::AVIF_TRANSFORM_IMIR as u32 != 0).then_some(im.imir.axis);
+        Ok(Metadata {
+            icc,
+            orientation: meta::irot_imir_to_orientation(irot, imir),
+            animated: d.imageCount > 1,
+            ..Default::default()
+        })
     }
 }
 
@@ -95,6 +132,6 @@ pub fn decode(data: &[u8]) -> Result<Pixels> {
         }
         a::avifRGBImageFreePixels(&mut rgb);
         check(r, "YUVToRGB")?;
-        Ok(Pixels { width: w, height: h, rgba: px })
+        Ok(Pixels::new(w, h, px))
     }
 }

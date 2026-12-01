@@ -1,18 +1,28 @@
 use super::LossyCodec;
+use crate::meta::{self, Metadata, PNG_COLOR_CHUNKS};
 use crate::pixels::Pixels;
 use anyhow::{Result, anyhow};
 use oxipng::{BitDepth, ColorType, Options, RawImage, StripChunks};
 
-fn oxi_opts() -> Options {
+fn oxi_opts(keep_icc: bool) -> Options {
     let mut o = Options::from_preset(4);
-    // Drop text/time/EXIF chunks but keep color-relevant ones (iCCP, sRGB, gAMA, cHRM).
-    o.strip = StripChunks::Safe;
+    // Keep chunks that affect rendering (color + APNG animation + pixel
+    // density); drop text, time, EXIF (re-added minimal) and the rest.
+    // oxipng's own `Safe` set would drop gAMA and cHRM.
+    let mut keep: oxipng::IndexSet<[u8; 4]> = PNG_COLOR_CHUNKS.into_iter().collect();
+    keep.extend([*b"pHYs", *b"acTL", *b"fcTL", *b"fdAT"]);
+    if keep_icc {
+        keep.insert(*b"iCCP");
+    }
+    o.strip = StripChunks::Keep(keep);
     o
 }
 
-/// Pixel-exact recompression of the original file.
-pub fn lossless(original: &[u8]) -> Result<Vec<u8>> {
-    oxipng::optimize_from_memory(original, &oxi_opts()).map_err(|e| anyhow!("oxipng: {e}"))
+/// Pixel-exact recompression of the original file (APNG frames included).
+pub fn lossless(original: &[u8], meta: &Metadata) -> Result<Vec<u8>> {
+    let png = oxipng::optimize_from_memory(original, &oxi_opts(meta.icc.is_some())).map_err(|e| anyhow!("oxipng: {e}"))?;
+    let extra: Vec<Vec<u8>> = meta.orientation_exif().iter().map(|e| meta::png_chunk(b"eXIf", e)).collect();
+    Ok(meta::png_insert_before_idat(&png, &extra))
 }
 
 /// Palette quantization with libimagequant, then oxipng. The knob is
@@ -31,7 +41,7 @@ impl LossyCodec for Palette {
     fn start(&self) -> f32 {
         80.0
     }
-    fn encode(&self, img: &Pixels, q: f32) -> Result<Vec<u8>> {
+    fn encode(&self, img: &Pixels, q: f32, meta: &Metadata) -> Result<Vec<u8>> {
         let mut attr = imagequant::new();
         attr.set_quality(0, q.round().clamp(0.0, 100.0) as u8)?;
         attr.set_speed(3)?;
@@ -45,7 +55,7 @@ impl LossyCodec for Palette {
         res.set_dithering_level(if self.dither { 1.0 } else { 0.0 })?;
         let (palette, indices) = res.remapped(&mut image)?;
         let palette = palette.iter().map(|c| rgb::RGBA8::new(c.r, c.g, c.b, c.a)).collect();
-        let raw = RawImage::new(
+        let mut raw = RawImage::new(
             img.width as u32,
             img.height as u32,
             ColorType::Indexed { palette },
@@ -53,6 +63,14 @@ impl LossyCodec for Palette {
             indices,
         )
         .map_err(|e| anyhow!("oxipng raw: {e}"))?;
-        raw.create_optimized_png(&oxi_opts()).map_err(|e| anyhow!("oxipng: {e}"))
+        if let Some(icc) = &meta.icc {
+            raw.add_icc_profile(icc);
+        }
+        for (ty, body) in &meta.png_color_chunks {
+            raw.add_png_chunk(*ty, body.clone());
+        }
+        let png = raw.create_optimized_png(&oxi_opts(meta.icc.is_some())).map_err(|e| anyhow!("oxipng: {e}"))?;
+        let extra: Vec<Vec<u8>> = meta.orientation_exif().iter().map(|e| meta::png_chunk(b"eXIf", e)).collect();
+        Ok(meta::png_insert_before_idat(&png, &extra))
     }
 }

@@ -1,5 +1,6 @@
 mod codecs;
 mod crops;
+mod meta;
 mod metric;
 mod pixels;
 mod search;
@@ -7,7 +8,7 @@ mod search;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use metric::{Reference, Scores};
-use pixels::{Format, Pixels};
+use pixels::{Format, Pixels, Source};
 use rayon::prelude::*;
 use search::{Constraints, Probe};
 use std::path::{Path, PathBuf};
@@ -66,6 +67,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Print the metadata imgopt reads from (and would preserve in) each file.
+    Meta { files: Vec<PathBuf> },
     /// Export pixel-exact crops (worst region of the guide variant) for visual comparison.
     Crops {
         #[arg(long)]
@@ -142,24 +145,48 @@ struct Chosen {
     scores: Scores,
 }
 
+/// DPR from a density suffix in the file name: `@2x`, `_2x`, `@1.5x`, also
+/// when followed by a bundler hash (`name@2x-BWxbY6T8.png`). Last match wins.
 fn dpr_from_name(p: &Path) -> f32 {
-    // Matches `name@2x.png`, and also bundler-hashed `name@2x-BWxbY6T8.png`.
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let Some(i) = name.rfind('@') else { return 1.0 };
-    let rest = &name[i + 1..];
-    let Some(x) = rest.find('x') else { return 1.0 };
-    let after_ok = rest[x + 1..].chars().next().is_none_or(|c| matches!(c, '.' | '-' | '_'));
-    match rest[..x].parse::<f32>() {
-        Ok(v) if after_ok && (1.0..=4.0).contains(&v) => v,
-        _ => 1.0,
+    let b = name.as_bytes();
+    let mut found = 1.0;
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'@' && c != b'_' {
+            continue;
+        }
+        let rest = &name[i + 1..];
+        let num_len = rest.bytes().take_while(|c| c.is_ascii_digit() || *c == b'.').count();
+        if num_len == 0 || rest.as_bytes().get(num_len) != Some(&b'x') {
+            continue;
+        }
+        let after = rest.as_bytes().get(num_len + 1);
+        if !after.is_none_or(|c| matches!(c, b'.' | b'-' | b'_' | b'@')) {
+            continue;
+        }
+        if let Ok(v) = rest[..num_len].parse::<f32>()
+            && (1.0..=4.0).contains(&v)
+        {
+            found = v;
+        }
     }
+    found
 }
 
 fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Option<Vec<u8>>)> {
     let t0 = std::time::Instant::now();
-    let (px, fmt, orig) = Pixels::load(path)?;
+    let src = Source::load(path)?;
+    let (px, fmt, orig, meta) = (&src.pixels, src.format, &src.data, &src.meta);
     if fmt == Format::Gif {
-        bail!("GIF is not covered by the spike");
+        bail!("GIF is not supported yet");
+    }
+    if meta.cmyk {
+        bail!("CMYK JPEG is not supported (re-encoding to RGB would change its colors)");
+    }
+    // Only the first frame is decoded, so lossy paths would drop animation.
+    // Animated PNG can still be recompressed losslessly; others are skipped.
+    if meta.animated && fmt != Format::Png {
+        bail!("animated {fmt:?} is not supported yet");
     }
     let dpr = opts.dpr.unwrap_or_else(|| dpr_from_name(path));
     let c = Constraints {
@@ -167,13 +194,15 @@ fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Op
         full_res_floor: opts.full_res_floor,
         butteraugli_max: opts.butteraugli_max,
     };
-    let reference = Reference::new(&px, dpr, opts.butteraugli_max.is_some())?;
+    let reference = Reference::new(px, dpr, opts.butteraugli_max.is_some(), meta.icc.as_deref())?;
+    let out_meta = meta.for_output();
+    let meta = &out_meta;
 
     let mut candidates = Vec::new();
     // (codec, q, bytes, scores)
     let mut pool: Vec<(&'static str, Option<f32>, Vec<u8>, Scores)> = Vec::new();
 
-    if let Some(r) = codecs::lossless(fmt, &px, &orig) {
+    if let Some(r) = codecs::lossless(fmt, px, orig, meta) {
         let data = r?;
         let s = Scores { eff: 100.0, full: 100.0, butteraugli: Some(0.0) };
         candidates.push(CandidateReport {
@@ -185,8 +214,9 @@ fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Op
         });
         pool.push(("lossless", None, data, s));
     }
-    for codec in codecs::lossy_for(fmt, &px, opts.avif_speed) {
-        let o = search::search(codec.as_ref(), &px, &reference, &c, opts.max_iters)?;
+    let lossy = if meta.animated { vec![] } else { codecs::lossy_for(fmt, px, opts.avif_speed) };
+    for codec in lossy {
+        let o = search::search(codec.as_ref(), px, meta, &reference, &c, opts.max_iters)?;
         let (best_q, best_bytes) = match &o.best {
             Some((i, d)) => (Some(o.probes[*i].q), Some(d.len())),
             None => (None, None),
@@ -258,13 +288,14 @@ struct Baseline {
 /// Score third-party outputs (or, with no dirs, our emulation of calibre's
 /// fixed-quality defaults) against the original.
 fn baselines(path: &Path, rel: &Path, dirs: &[(String, PathBuf)], opts: &Opts) -> Result<Vec<Baseline>> {
-    let (px, fmt, _) = Pixels::load(path)?;
+    let src = Source::load(path)?;
+    let (px, fmt) = (&src.pixels, src.format);
     let dpr = opts.dpr.unwrap_or_else(|| dpr_from_name(path));
-    let r = Reference::new(&px, dpr, opts.butteraugli_max.is_some())?;
+    let r = Reference::new(px, dpr, opts.butteraugli_max.is_some(), src.meta.icc.as_deref())?;
     let mut out = Vec::new();
     if dirs.is_empty() {
-        if let Some((codec, q)) = codecs::calibre_baseline(fmt, &px, opts.avif_speed) {
-            let (data, scores, _, _) = search::evaluate(codec.as_ref(), &px, &r, q, None)?;
+        if let Some((codec, q)) = codecs::calibre_baseline(fmt, px, opts.avif_speed) {
+            let (data, scores, _, _) = search::evaluate(codec.as_ref(), px, &src.meta, &r, q, None)?;
             out.push(Baseline { name: format!("emulated-calibre({} q{q})", codec.name()), bytes: data.len(), scores });
         }
     }
@@ -278,10 +309,33 @@ fn baselines(path: &Path, rel: &Path, dirs: &[(String, PathBuf)], opts: &Opts) -
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Score { original, distorted, dpr, butteraugli } => {
-            let (a, _, _) = Pixels::load(&original)?;
+            let a = Source::load(&original)?;
             let (b, _, _) = Pixels::load(&distorted)?;
-            let s = Reference::new(&a, dpr, butteraugli)?.score(&b, None)?;
+            let s = Reference::new(&a.pixels, dpr, butteraugli, a.meta.icc.as_deref())?.score(&b, None)?;
             println!("{}", serde_json::to_string_pretty(&s)?);
+        }
+        Cmd::Meta { files } => {
+            for f in files {
+                let data = std::fs::read(&f)?;
+                let Some(fmt) = Format::sniff(&data) else {
+                    eprintln!("{}: not an image", f.display());
+                    continue;
+                };
+                let m = meta::extract(&data, fmt)?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "file": f.display().to_string(),
+                        "format": fmt,
+                        "icc_bytes": m.icc.as_ref().map(Vec::len),
+                        "icc_srgb_equivalent": m.icc.as_deref().map(metric::icc_is_srgb_equivalent),
+                        "orientation": m.orientation,
+                        "png_color_chunks": m.png_color_chunks.iter().map(|(t, _)| String::from_utf8_lossy(t).into_owned()).collect::<Vec<_>>(),
+                        "animated": m.animated,
+                        "cmyk": m.cmyk,
+                    })
+                );
+            }
         }
         Cmd::Crops { original, variants, guide, css_width, css_height, dpr, out } => {
             let vs: Vec<(String, PathBuf)> = variants
@@ -364,6 +418,32 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dpr_from_name;
+    use std::path::Path;
+
+    #[test]
+    fn dpr_suffixes() {
+        for (name, dpr) in [
+            ("hero.png", 1.0),
+            ("hero@2x.png", 2.0),
+            ("hero@3x.webp", 3.0),
+            ("hero@1.5x.jpg", 1.5),
+            ("hero_2x.webp", 2.0),
+            ("banner--wide_2x.webp", 2.0),
+            ("card-img-3@2x-BWxbY6T8.jpg", 2.0),
+            ("name@2x__f1e52981.png", 2.0),
+            ("box_2xl.png", 1.0),
+            ("ratio_16x9.png", 1.0),
+            ("icon@10x.png", 1.0),
+            ("user@example.png", 1.0),
+        ] {
+            assert_eq!(dpr_from_name(Path::new(name)), dpr, "{name}");
+        }
+    }
 }
 
 fn print_report(r: &FileReport) {

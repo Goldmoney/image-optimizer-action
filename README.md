@@ -26,6 +26,25 @@ GitHub Action wrapper, manifest, GIF and config file come next.
    encode that was actually scored and passed.
 5. Keep the original unless the best candidate saves ≥ `--min-savings-pct`.
 
+## Metadata
+
+Kept: what changes how the image looks. Dropped: everything else.
+
+| | kept | dropped |
+|---|---|---|
+| ICC profile | verbatim, unless it is sRGB-equivalent (≤ 1.5 8-bit steps from sRGB on a test grid), since untagged = sRGB in browsers. In PNG it is kept anyway when gAMA/cHRM are present, because iCCP overrides them | – |
+| Orientation | as a one-tag EXIF block (JPEG APP1, PNG eXIf, WebP EXIF); AVIF uses irot/imir. Pixels are never rotated, so dimensions don't change | all other EXIF (camera, GPS, timestamps) |
+| PNG | sRGB, gAMA, cHRM, cICP, pHYs, APNG chunks | tEXt/zTXt/iTXt, tIME, others |
+| WebP / AVIF | ICC, orientation | XMP |
+
+Scoring converts both images to sRGB through the ICC profile, and 16-bit
+PNGs are scored from their 16-bit samples.
+
+Skipped with a reason: CMYK JPEG (re-encoding to RGB changes colors),
+animated WebP/AVIF/GIF. Animated PNG gets lossless recompression only.
+
+`imgopt meta FILE...` prints what is read from each file.
+
 ## Usage
 
 ```sh

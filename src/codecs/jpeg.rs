@@ -1,4 +1,5 @@
 use super::LossyCodec;
+use crate::meta::Metadata;
 use crate::pixels::Pixels;
 use anyhow::{Result, anyhow};
 
@@ -16,7 +17,7 @@ impl LossyCodec for Jpegli {
     fn start(&self) -> f32 {
         80.0
     }
-    fn encode(&self, img: &Pixels, q: f32) -> Result<Vec<u8>> {
+    fn encode(&self, img: &Pixels, q: f32, meta: &Metadata) -> Result<Vec<u8>> {
         // JPEG has no alpha; callers only send opaque images here.
         let rgb: Vec<u8> = img.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
         let (w, h) = (img.width, img.height);
@@ -27,6 +28,12 @@ impl LossyCodec for Jpegli {
             c.set_progressive_mode();
             c.set_optimize_coding(true);
             let mut s = c.start_compress(Vec::new())?;
+            if let Some(exif) = meta.orientation_exif() {
+                s.write_marker(jpegli::Marker::APP(1), &[b"Exif\0\0".as_slice(), &exif].concat());
+            }
+            if let Some(icc) = &meta.icc {
+                s.write_icc_profile(icc);
+            }
             s.write_scanlines(&rgb)?;
             s.finish()
         })

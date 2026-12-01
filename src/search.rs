@@ -8,6 +8,7 @@
 //! always the smallest file among encodes that were actually scored and passed.
 
 use crate::codecs::LossyCodec;
+use crate::meta::Metadata;
 use crate::metric::{Reference, Scores};
 use crate::pixels::Pixels;
 use anyhow::Result;
@@ -55,12 +56,13 @@ pub struct Outcome {
 pub fn evaluate(
     codec: &dyn LossyCodec,
     img: &Pixels,
+    meta: &Metadata,
     reference: &Reference,
     q: f32,
     full_gate: Option<f64>,
 ) -> Result<(Vec<u8>, Scores, u128, u128)> {
     let t = Instant::now();
-    let data = codec.encode(img, q)?;
+    let data = codec.encode(img, q, meta)?;
     let decoded = codec.decode(&data)?;
     let encode_ms = t.elapsed().as_millis();
     let t = Instant::now();
@@ -86,6 +88,7 @@ const MIN_GAIN: f64 = 0.02;
 pub fn search(
     codec: &dyn LossyCodec,
     img: &Pixels,
+    meta: &Metadata,
     reference: &Reference,
     c: &Constraints,
     max_iters: usize,
@@ -97,7 +100,7 @@ pub fn search(
     // Phase 1: effective-scale constraints only (full-res scoring is ~4× the
     // cost and rarely binding), never computing the full-res score.
     let eff_only = Constraints { full_res_floor: f64::NEG_INFINITY, ..*c };
-    run(codec, img, reference, &eff_only, Some(f64::INFINITY), codec.start(), max_iters, &mut st);
+    run(codec, img, meta, reference, &eff_only, Some(f64::INFINITY), codec.start(), max_iters, &mut st);
 
     // Phase 2: verify the full-res floor on the winner; if it fails, search
     // upwards with the full constraint set. Phase-1 failures stay failures.
@@ -113,7 +116,7 @@ pub fn search(
             st.hi = None;
             // Phase-1 passes were judged without the floor: re-probe them if needed.
             st.seen = st.probes.iter().filter(|p| !p.pass).map(|p| p.q).collect();
-            run(codec, img, reference, c, Some(c.target), start, max_iters, &mut st);
+            run(codec, img, meta, reference, c, Some(c.target), start, max_iters, &mut st);
         }
     }
     Ok(Outcome { codec: codec.name(), probes: st.probes, best: st.best, millis: t0.elapsed().as_millis() })
@@ -123,6 +126,7 @@ pub fn search(
 fn run(
     codec: &dyn LossyCodec,
     img: &Pixels,
+    meta: &Metadata,
     reference: &Reference,
     c: &Constraints,
     full_gate: Option<f64>,
@@ -142,7 +146,7 @@ fn run(
         }
         st.seen.push(q);
         // An encoder error at one setting counts as a failed probe, not a failed file.
-        let (data, scores, encode_ms, score_ms, m) = match evaluate(codec, img, reference, q, full_gate) {
+        let (data, scores, encode_ms, score_ms, m) = match evaluate(codec, img, meta, reference, q, full_gate) {
             Ok((d, s, e, t)) => {
                 let m = c.margin(&s, dpr);
                 (d, s, e, t, m)

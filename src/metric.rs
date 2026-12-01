@@ -9,9 +9,14 @@
 //!   alpha channel are caught.
 //! * Optionally, Butteraugli max-norm at the effective scale catches small
 //!   localized artifacts that SSIMULACRA2's averaging can miss.
+//! * Pixels are converted to sRGB through the embedded ICC profile (if any)
+//!   before scoring; candidates carry the same profile, so the same transform
+//!   applies. 16-bit sources are scored from their 16-bit samples.
 
 use crate::pixels::Pixels;
 use anyhow::{Result, anyhow};
+use moxcms::{ColorProfile, DataColorSpace, Layout, Transform16BitExecutor, TransformOptions};
+use std::sync::{Arc, OnceLock};
 use butteraugli::{ButteraugliParams, ButteraugliReference};
 use ssimulacra2::{LinearRgb, compute_frame_ssimulacra2};
 
@@ -39,28 +44,94 @@ pub struct Reference {
     eff_h: usize,
     dpr: f32,
     variants: Vec<Variant>,
+    cm: Option<Arc<Transform16BitExecutor>>,
 }
 
-fn srgb_to_linear_lut() -> [f32; 256] {
-    let mut lut = [0f32; 256];
-    for (i, v) in lut.iter_mut().enumerate() {
-        let c = i as f32 / 255.0;
-        *v = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+/// File color space → sRGB, from an embedded ICC profile. None when there is
+/// no profile, it isn't an RGB profile, or it can't be parsed (then pixels
+/// are treated as sRGB, which is what browsers do for untagged images).
+pub fn icc_to_srgb(icc: Option<&[u8]>) -> Option<Arc<Transform16BitExecutor>> {
+    let src = ColorProfile::new_from_slice(icc?).ok()?;
+    if src.color_space != DataColorSpace::Rgb {
+        return None;
     }
-    lut
+    src.create_transform_16bit(Layout::Rgba, &ColorProfile::new_srgb(), Layout::Rgba, TransformOptions::default())
+        .ok()
 }
 
-/// Composite onto a uniform background (in linear light) and return linear RGB.
-pub fn to_linear(px: &Pixels, bg: f32) -> Vec<[f32; 3]> {
-    let lut = srgb_to_linear_lut();
-    px.rgba
+/// True if the profile maps colors to sRGB within 1.5 8-bit steps (compact
+/// sRGB profiles quantize their primaries and deviate by ~0.7 steps; wide
+/// gamut profiles deviate by tens of steps), i.e.
+/// dropping it (browsers assume sRGB for untagged images) changes nothing.
+pub fn icc_is_srgb_equivalent(icc: &[u8]) -> bool {
+    let Ok(p) = ColorProfile::new_from_slice(icc) else { return false };
+    if p.color_space != DataColorSpace::Rgb {
+        return false;
+    }
+    let Some(t) = icc_to_srgb(Some(icc)) else { return false };
+    let steps = [0u16, 4096, 16384, 32768, 49152, 61440, 65535];
+    let mut src = Vec::new();
+    for r in steps {
+        for g in steps {
+            for b in steps {
+                src.extend_from_slice(&[r, g, b, 65535]);
+            }
+        }
+    }
+    let mut dst = vec![0u16; src.len()];
+    if t.transform(&src, &mut dst).is_err() {
+        return false;
+    }
+    src.iter().zip(&dst).all(|(a, b)| a.abs_diff(*b) <= 385)
+}
+
+fn linear_lut16() -> &'static [f32] {
+    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        (0..=65535u32)
+            .map(|i| {
+                let c = i as f32 / 65535.0;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            })
+            .collect()
+    })
+}
+
+/// 16-bit RGBA in sRGB: from the 16-bit samples if present, else widened 8-bit,
+/// passed through the ICC transform when there is one.
+fn to_srgb16(px: &Pixels, cm: Option<&Transform16BitExecutor>) -> Vec<u16> {
+    let src: Vec<u16> = match &px.rgba16 {
+        Some(v) => v.clone(),
+        None => px.rgba.iter().map(|&v| v as u16 * 257).collect(),
+    };
+    match cm {
+        Some(t) => {
+            let mut dst = vec![0u16; src.len()];
+            match t.transform(&src, &mut dst) {
+                Ok(()) => dst,
+                Err(_) => src,
+            }
+        }
+        None => src,
+    }
+}
+
+fn linearize(px: &Pixels, bg: f32, cm: Option<&Transform16BitExecutor>) -> Vec<[f32; 3]> {
+    let lut = linear_lut16();
+    to_srgb16(px, cm)
         .chunks_exact(4)
         .map(|p| {
-            let a = p[3] as f32 / 255.0;
-            let c = |v: u8| lut[v as usize] * a + bg * (1.0 - a);
+            let a = p[3] as f32 / 65535.0;
+            let c = |v: u16| lut[v as usize] * a + bg * (1.0 - a);
             [c(p[0]), c(p[1]), c(p[2])]
         })
         .collect()
+}
+
+/// Composite onto a uniform background (in linear light) and return linear
+/// RGB, treating pixels as sRGB.
+pub fn to_linear(px: &Pixels, bg: f32) -> Vec<[f32; 3]> {
+    linearize(px, bg, None)
 }
 
 /// Area-average resample (exact box filter for integer factors, correct
@@ -127,7 +198,8 @@ fn ssim2(a: &[[f32; 3]], b: &[[f32; 3]], w: usize, h: usize) -> Result<f64> {
 }
 
 impl Reference {
-    pub fn new(orig: &Pixels, dpr: f32, use_butteraugli: bool) -> Result<Reference> {
+    pub fn new(orig: &Pixels, dpr: f32, use_butteraugli: bool, icc: Option<&[u8]>) -> Result<Reference> {
+        let cm = icc_to_srgb(icc);
         let dpr = dpr.max(1.0);
         let (w, h) = (orig.width, orig.height);
         let eff_w = ((w as f32 / dpr).round() as usize).max(8);
@@ -135,7 +207,7 @@ impl Reference {
         let bgs: &[f32] = if orig.has_alpha() { &[0.0, 1.0] } else { &[0.0] };
         let mut variants = Vec::new();
         for &bg in bgs {
-            let full = to_linear(orig, bg);
+            let full = linearize(orig, bg, cm.as_deref());
             let eff = resample_area(&full, w, h, eff_w, eff_h);
             let butter = if use_butteraugli {
                 let flat: Vec<f32> = eff.iter().flatten().copied().collect();
@@ -148,7 +220,7 @@ impl Reference {
             };
             variants.push(Variant { bg, full, eff, butter });
         }
-        Ok(Reference { width: w, height: h, eff_w, eff_h, dpr, variants })
+        Ok(Reference { width: w, height: h, eff_w, eff_h, dpr, variants, cm })
     }
 
     pub fn dpr(&self) -> f32 {
@@ -166,7 +238,7 @@ impl Reference {
         let scaled = self.eff_w != self.width || self.eff_h != self.height;
         let mut fulls = Vec::new();
         for v in &self.variants {
-            let full = to_linear(cand, v.bg);
+            let full = linearize(cand, v.bg, self.cm.as_deref());
             let eff = resample_area(&full, self.width, self.height, self.eff_w, self.eff_h);
             let e = ssim2(&v.eff, &eff, self.eff_w, self.eff_h)?;
             s.eff = s.eff.min(e);
@@ -206,13 +278,52 @@ mod tests {
 
     #[test]
     fn identical_images_score_100() {
-        let px = Pixels {
-            width: 32,
-            height: 32,
-            rgba: (0..32 * 32 * 4).map(|i| (i * 7 % 251) as u8).collect(),
-        };
-        let r = Reference::new(&px, 2.0, false).unwrap();
+        let px = Pixels::new(32, 32, (0..32 * 32 * 4).map(|i| (i * 7 % 251) as u8).collect());
+        let r = Reference::new(&px, 2.0, false, None).unwrap();
         let s = r.score(&px, None).unwrap();
         assert!(s.eff > 99.9 && s.full > 99.9, "{s:?}");
+    }
+
+    fn gradient(w: usize, h: usize) -> Pixels {
+        let mut v = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                v.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 128, 255]);
+            }
+        }
+        Pixels::new(w, h, v)
+    }
+
+    #[test]
+    fn display_p3_profile_changes_linear_values() {
+        let px = gradient(16, 16);
+        let p3 = ColorProfile::new_display_p3().encode().unwrap();
+        let cm = icc_to_srgb(Some(&p3)).expect("P3 → sRGB transform");
+        let a = linearize(&px, 0.0, None);
+        let b = linearize(&px, 0.0, Some(&*cm));
+        // Saturated P3 red is out of sRGB gamut, so values must differ.
+        let diff: f32 = a.iter().zip(&b).map(|(x, y)| (x[0] - y[0]).abs()).sum();
+        assert!(diff > 0.1, "transform had no effect");
+        // And an identical candidate still scores 100 with the profile applied.
+        let r = Reference::new(&gradient(32, 32), 1.0, false, Some(&p3)).unwrap();
+        assert!(r.score(&gradient(32, 32), None).unwrap().eff > 99.9);
+    }
+
+    #[test]
+    fn srgb_equivalence() {
+        assert!(icc_is_srgb_equivalent(&ColorProfile::new_srgb().encode().unwrap()));
+        assert!(!icc_is_srgb_equivalent(&ColorProfile::new_display_p3().encode().unwrap()));
+        assert!(!icc_is_srgb_equivalent(&ColorProfile::new_adobe_rgb().encode().unwrap()));
+        assert!(!icc_is_srgb_equivalent(b"not a profile"));
+    }
+
+    #[test]
+    fn sixteen_bit_reference_is_used() {
+        let mut px = gradient(32, 32);
+        // 16-bit samples that differ from the 8-bit ones by sub-8-bit amounts.
+        px.rgba16 = Some(px.rgba.iter().map(|&v| v as u16 * 257 + 100).collect());
+        let a = linearize(&px, 0.0, None);
+        let b = to_linear(&Pixels::new(32, 32, px.rgba.clone()), 0.0);
+        assert!(a.iter().zip(&b).any(|(x, y)| x[0] != y[0]));
     }
 }

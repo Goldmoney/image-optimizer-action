@@ -1,4 +1,5 @@
 use super::LossyCodec;
+use crate::meta::Metadata;
 use crate::pixels::Pixels;
 use anyhow::{Result, bail};
 use libwebp_sys as w;
@@ -48,24 +49,56 @@ impl LossyCodec for WebpLossy {
     fn start(&self) -> f32 {
         75.0
     }
-    fn encode(&self, img: &Pixels, q: f32) -> Result<Vec<u8>> {
-        encode(img, |c| {
+    fn encode(&self, img: &Pixels, q: f32, meta: &Metadata) -> Result<Vec<u8>> {
+        mux(encode(img, |c| {
             c.quality = q;
-            // Spike knobs for A/B runs (IMGOPT_WEBP_METHOD, IMGOPT_WEBP_SHARP_YUV).
-            c.method = std::env::var("IMGOPT_WEBP_METHOD").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-            c.use_sharp_yuv = std::env::var("IMGOPT_WEBP_SHARP_YUV").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            // method 5 beat 4 at equal score; sharp YUV saves ~9% on 1× photos
+            // (A/B on a corpus of real original uploads).
+            c.method = 5;
+            c.use_sharp_yuv = 1;
             c.alpha_quality = 100;
-        })
+        })?, meta)
     }
 }
 
-pub fn encode_lossless(img: &Pixels) -> Result<Vec<u8>> {
-    encode(img, |c| {
-        c.lossless = 1;
-        c.quality = 100.0;
-        c.method = 6;
-        c.exact = 0;
-    })
+pub fn encode_lossless(img: &Pixels, meta: &Metadata) -> Result<Vec<u8>> {
+    mux(
+        encode(img, |c| {
+            c.lossless = 1;
+            c.quality = 100.0;
+            c.method = 6;
+            c.exact = 0;
+        })?,
+        meta,
+    )
+}
+
+/// Wrap a bare WebP into an extended (VP8X) container with ICCP / EXIF chunks.
+fn mux(webp: Vec<u8>, meta: &Metadata) -> Result<Vec<u8>> {
+    let exif = meta.orientation_exif();
+    if meta.icc.is_none() && exif.is_none() {
+        return Ok(webp);
+    }
+    unsafe {
+        let m = w::WebPMuxNew();
+        if m.is_null() {
+            bail!("WebPMuxNew failed");
+        }
+        let data = |v: &[u8]| w::WebPData { bytes: v.as_ptr(), size: v.len() };
+        let mut ok = w::WebPMuxSetImage(m, &data(&webp), 1) == w::WebPMuxError::WEBP_MUX_OK;
+        if let Some(icc) = &meta.icc {
+            ok &= w::WebPMuxSetChunk(m, c"ICCP".as_ptr(), &data(icc), 1) == w::WebPMuxError::WEBP_MUX_OK;
+        }
+        if let Some(e) = &exif {
+            ok &= w::WebPMuxSetChunk(m, c"EXIF".as_ptr(), &data(e), 1) == w::WebPMuxError::WEBP_MUX_OK;
+        }
+        let mut out = w::WebPData { bytes: std::ptr::null(), size: 0 };
+        ok &= w::WebPMuxAssemble(m, &mut out) == w::WebPMuxError::WEBP_MUX_OK;
+        let result = ok.then(|| std::slice::from_raw_parts(out.bytes, out.size).to_vec());
+        w::WebPDataClear(&mut out);
+        w::WebPMuxDelete(m);
+        result.ok_or_else(|| anyhow::anyhow!("WebP mux failed"))
+    }
 }
 
 /// True if the RIFF container holds a VP8L (lossless) bitstream.
