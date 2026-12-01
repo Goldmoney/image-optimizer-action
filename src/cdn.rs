@@ -7,14 +7,14 @@
 //! against the committed file, at the DPR it is viewed at. The CDN serves the
 //! committed file itself when that is smaller than its own encode.
 
-use crate::codecs::webp::CdnWebp;
 use crate::codecs::LossyCodec;
+use crate::codecs::webp::CdnWebp;
 use crate::config::Settings;
+use crate::meta::Support;
 use crate::metric::Reference;
 use crate::pixels::Source;
-use crate::run::dpr_from_name;
 use crate::search::{self, Constraints};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::path::Path;
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -34,13 +34,13 @@ pub struct CdnQuality {
 /// the original upload, to compare delivery strategies).
 pub fn quality_for(key: &str, path: &Path, st: &Settings, at: Option<f32>, reference: Option<&Path>) -> Result<CdnQuality> {
     let src = Source::load(path)?;
-    let dpr = st.cdn_dpr.unwrap_or_else(|| dpr_from_name(path));
+    if let Support::Unsupported(why) = src.meta.support(src.format) {
+        bail!("{why}");
+    }
+    let dpr = st.cdn_dpr_for(path);
     let reference = match reference {
-        Some(r) => {
-            let rs = Source::load(r)?;
-            Reference::new(&rs.pixels, dpr, false, rs.meta.icc.as_deref())?
-        }
-        None => Reference::new(&src.pixels, dpr, false, src.meta.icc.as_deref())?,
+        Some(r) => Reference::for_source(&Source::load(r)?, dpr, false)?,
+        None => Reference::for_source(&src, dpr, false)?,
     };
     let meta = Default::default();
     let (quality, bytes, score) = match at {
@@ -52,13 +52,19 @@ pub fn quality_for(key: &str, path: &Path, st: &Settings, at: Option<f32>, refer
         None => {
             let c = Constraints { target: st.cdn_target, full_res_floor: f64::NEG_INFINITY, butteraugli_max: None };
             let o = search::search(&CdnWebp, &src.pixels, &meta, &reference, &c, 8)?;
+            let top = CdnWebp.range().1;
             match o.best {
                 Some((i, d)) => (Some(o.probes[i].q as u32), d.len(), o.probes[i].scores.eff),
-                None => {
-                    let top = CdnWebp.range().1;
-                    let (d, s, _, _) = search::evaluate(&CdnWebp, &src.pixels, &meta, &reference, top, Some(f64::INFINITY))?;
-                    (None, d.len(), s.eff)
-                }
+                // Even the top quality fails: report it (the search has
+                // usually scored it already, with the same effective-only gate).
+                None => match o.probes.iter().find(|p| p.q == top && p.error.is_none()) {
+                    Some(p) => (None, p.bytes, p.scores.eff),
+                    None => {
+                        let (d, s, _, _) =
+                            search::evaluate(&CdnWebp, &src.pixels, &meta, &reference, top, Some(f64::INFINITY))?;
+                        (None, d.len(), s.eff)
+                    }
+                },
             }
         }
     };

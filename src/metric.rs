@@ -13,10 +13,10 @@
 //!   before scoring; candidates carry the same profile, so the same transform
 //!   applies. 16-bit sources are scored from their 16-bit samples.
 
-use crate::pixels::Pixels;
+use crate::pixels::{Pixels, Source};
 use anyhow::{Result, anyhow};
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform16BitExecutor, TransformOptions};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use butteraugli::{ButteraugliParams, ButteraugliReference};
 use crate::ssim2::{LinearRgb, Ssim2Reference};
 
@@ -34,10 +34,10 @@ struct Variant {
     bg: f32,
     /// Precomputed SSIMULACRA2 source side at display scale.
     eff_ref: Ssim2Reference,
-    /// Full-resolution linear pixels, kept only when DPR > 1, and the
-    /// full-resolution reference built from them on first use (floor checks).
-    full: Option<Vec<[f32; 3]>>,
-    full_ref: std::sync::OnceLock<Ssim2Reference>,
+    /// Full-resolution linear pixels, kept only when DPR > 1 until the
+    /// full-resolution reference is built from them on first use (floor checks).
+    full: Mutex<Option<Vec<[f32; 3]>>>,
+    full_ref: OnceLock<Ssim2Reference>,
     butter: Option<ButteraugliReference>,
 }
 
@@ -126,9 +126,10 @@ fn to_srgb16(px: &Pixels, cm: Option<&Transform16BitExecutor>) -> Vec<u16> {
     }
 }
 
-fn linearize(px: &Pixels, bg: f32, cm: Option<&Transform16BitExecutor>) -> Vec<[f32; 3]> {
+/// Composite 16-bit sRGB RGBA onto a uniform background (in linear light).
+fn composite(srgb16: &[u16], bg: f32) -> Vec<[f32; 3]> {
     let lut = linear_lut16();
-    to_srgb16(px, cm)
+    srgb16
         .chunks_exact(4)
         .map(|p| {
             let a = p[3] as f32 / 65535.0;
@@ -138,10 +139,10 @@ fn linearize(px: &Pixels, bg: f32, cm: Option<&Transform16BitExecutor>) -> Vec<[
         .collect()
 }
 
-/// Composite onto a uniform background (in linear light) and return linear
-/// RGB, treating pixels as sRGB.
-pub fn to_linear(px: &Pixels, bg: f32) -> Vec<[f32; 3]> {
-    linearize(px, bg, None)
+/// Linear RGB composited onto `bg`, through the ICC transform when there is
+/// one (None: pixels are treated as sRGB).
+pub fn linearize(px: &Pixels, bg: f32, cm: Option<&Transform16BitExecutor>) -> Vec<[f32; 3]> {
+    composite(&to_srgb16(px, cm), bg)
 }
 
 /// Area-average resample (exact box filter for integer factors, correct
@@ -205,37 +206,50 @@ fn linear(px: Vec<[f32; 3]>, w: usize, h: usize) -> Result<LinearRgb> {
     LinearRgb::new(px, w, h).map_err(|e| anyhow!("{e:?}"))
 }
 
+fn ssim2_error(e: impl std::fmt::Debug) -> anyhow::Error {
+    anyhow!("ssimulacra2: {e:?}")
+}
+
 fn reference(px: Vec<[f32; 3]>, w: usize, h: usize) -> Result<Ssim2Reference> {
-    Ssim2Reference::new(linear(px, w, h)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))
+    Ssim2Reference::new(linear(px, w, h)?).map_err(ssim2_error)
+}
+
+fn compare(r: &Ssim2Reference, px: Vec<[f32; 3]>, w: usize, h: usize) -> Result<f64> {
+    r.compare(linear(px, w, h)?).map_err(ssim2_error)
 }
 
 impl Reference {
+    /// Reference for a loaded source, through its own ICC profile.
+    pub fn for_source(src: &Source, dpr: f32, use_butteraugli: bool) -> Result<Reference> {
+        Reference::new(&src.pixels, dpr, use_butteraugli, src.meta.icc.as_deref())
+    }
+
     pub fn new(orig: &Pixels, dpr: f32, use_butteraugli: bool, icc: Option<&[u8]>) -> Result<Reference> {
         let cm = icc_to_srgb(icc);
         let dpr = dpr.max(1.0);
         let (w, h) = (orig.width, orig.height);
         let eff_w = ((w as f32 / dpr).round() as usize).max(8);
         let eff_h = ((h as f32 / dpr).round() as usize).max(8);
+        let scaled = eff_w != w || eff_h != h;
         let bgs: &[f32] = if orig.has_alpha() { &[0.0, 1.0] } else { &[0.0] };
+        let srgb = to_srgb16(orig, cm.as_deref());
         let mut variants = Vec::new();
         for &bg in bgs {
-            let full = linearize(orig, bg, cm.as_deref());
-            let eff = resample_area(&full, w, h, eff_w, eff_h);
+            let full = composite(&srgb, bg);
+            let (eff, full) = if scaled { (resample_area(&full, w, h, eff_w, eff_h), Some(full)) } else { (full, None) };
             let butter = if use_butteraugli {
-                let flat: Vec<f32> = eff.iter().flatten().copied().collect();
                 Some(
-                    ButteraugliReference::new_linear(&flat, eff_w, eff_h, ButteraugliParams::new())
+                    ButteraugliReference::new_linear(eff.as_flattened(), eff_w, eff_h, ButteraugliParams::new())
                         .map_err(|e| anyhow!("butteraugli: {e:?}"))?,
                 )
             } else {
                 None
             };
-            let scaled = eff_w != w || eff_h != h;
             variants.push(Variant {
                 bg,
                 eff_ref: reference(eff, eff_w, eff_h)?,
-                full: scaled.then_some(full),
-                full_ref: std::sync::OnceLock::new(),
+                full: Mutex::new(full),
+                full_ref: OnceLock::new(),
                 butter,
             });
         }
@@ -250,12 +264,18 @@ impl Reference {
         self.eff_w != self.width || self.eff_h != self.height
     }
 
-    /// The full-resolution reference, built on first use.
+    /// The full-resolution reference, built on first use (from the kept
+    /// pixels, which are then no longer needed).
     fn full_ref<'a>(&self, v: &'a Variant) -> Result<&'a Ssim2Reference> {
         if let Some(r) = v.full_ref.get() {
             return Ok(r);
         }
-        let built = reference(v.full.clone().expect("kept when scaled"), self.width, self.height)?;
+        let mut full = v.full.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = v.full_ref.get() {
+            return Ok(r);
+        }
+        let px = full.take().ok_or_else(|| anyhow!("full-resolution reference unavailable"))?;
+        let built = reference(px, self.width, self.height)?;
         Ok(v.full_ref.get_or_init(|| built))
     }
 
@@ -269,10 +289,10 @@ impl Reference {
         if cand.width != self.width || cand.height != self.height {
             return Err(anyhow!("candidate dimensions differ from original"));
         }
+        let srgb = to_srgb16(cand, self.cm.as_deref());
         let mut full = f64::INFINITY;
         for v in &self.variants {
-            let lin = linearize(cand, v.bg, self.cm.as_deref());
-            let f = self.full_ref(v)?.compare(linear(lin, self.width, self.height)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
+            let f = compare(self.full_ref(v)?, composite(&srgb, v.bg), self.width, self.height)?;
             full = full.min(f);
         }
         Ok(full)
@@ -300,28 +320,29 @@ impl Reference {
         }
         let mut s = Scores { eff: f64::INFINITY, full: f64::INFINITY, butteraugli: None };
         let scaled = self.scaled();
+        let srgb = to_srgb16(cand, cm);
         let mut fulls = Vec::new();
         for v in &self.variants {
-            let full = linearize(cand, v.bg, cm);
-            let eff = resample_area(&full, self.width, self.height, self.eff_w, self.eff_h);
-            let flat_for_butter: Option<Vec<f32>> = v.butter.as_ref().map(|_| eff.iter().flatten().copied().collect());
-            let e = v.eff_ref.compare(linear(eff, self.eff_w, self.eff_h)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
-            s.eff = s.eff.min(e);
-            if scaled {
+            let full = composite(&srgb, v.bg);
+            let eff = if scaled {
+                let eff = resample_area(&full, self.width, self.height, self.eff_w, self.eff_h);
                 fulls.push((v, full));
-            }
-            if let (Some(b), Some(flat)) = (&v.butter, flat_for_butter) {
-                let r = b.compare_linear(&flat).map_err(|e| anyhow!("butteraugli: {e:?}"))?;
+                eff
+            } else {
+                full
+            };
+            if let Some(b) = &v.butter {
+                let r = b.compare_linear(eff.as_flattened()).map_err(|e| anyhow!("butteraugli: {e:?}"))?;
                 let m = r.max_norm();
                 s.butteraugli = Some(s.butteraugli.map_or(m, |x: f64| x.max(m)));
             }
+            s.eff = s.eff.min(compare(&v.eff_ref, eff, self.eff_w, self.eff_h)?);
         }
         if !scaled {
             s.full = s.eff;
         } else if full_gate.is_none_or(|g| s.eff >= g) {
             for (v, full) in fulls {
-                let f = self.full_ref(v)?.compare(linear(full, self.width, self.height)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
-                s.full = s.full.min(f);
+                s.full = s.full.min(compare(self.full_ref(v)?, full, self.width, self.height)?);
             }
         } else {
             s.full = f64::NAN;
@@ -365,13 +386,7 @@ mod tests {
     }
 
     fn gradient(w: usize, h: usize) -> Pixels {
-        let mut v = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                v.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 128, 255]);
-            }
-        }
-        Pixels::new(w, h, v)
+        crate::pixels::test_image(w, h, |_, _| 255)
     }
 
     #[test]
@@ -403,7 +418,7 @@ mod tests {
         // 16-bit samples that differ from the 8-bit ones by sub-8-bit amounts.
         px.rgba16 = Some(px.rgba.iter().map(|&v| v as u16 * 257 + 100).collect());
         let a = linearize(&px, 0.0, None);
-        let b = to_linear(&Pixels::new(32, 32, px.rgba.clone()), 0.0);
+        let b = linearize(&Pixels::new(32, 32, px.rgba.clone()), 0.0, None);
         assert!(a.iter().zip(&b).any(|(x, y)| x[0] != y[0]));
     }
 }

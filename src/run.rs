@@ -2,8 +2,9 @@
 //! select files → consult config + manifest → optimize → structured results.
 //! Writing files and saving the manifest is left to the caller.
 
-use crate::codecs;
-use crate::config::{Config, Settings};
+use crate::codecs::{self, Lossless};
+use crate::config::{Config, Overrides, Settings};
+use crate::meta::Support;
 use crate::manifest::{self, Decision, Entry, Manifest, Status};
 use crate::metric::{Reference, Scores};
 use crate::pixels::{Format, Source};
@@ -45,68 +46,19 @@ pub struct Chosen {
     pub scores: Scores,
 }
 
-/// DPR from a density suffix in the file name: `@2x`, `_2x`, `@1.5x`, also
-/// when followed by a bundler hash (`name@2x-BWxbY6T8.png`). Last match wins.
-pub fn dpr_from_name(p: &Path) -> f32 {
-    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let b = name.as_bytes();
-    let mut found = 1.0;
-    for (i, &c) in b.iter().enumerate() {
-        if c != b'@' && c != b'_' {
-            continue;
-        }
-        let rest = &name[i + 1..];
-        let num_len = rest.bytes().take_while(|c| c.is_ascii_digit() || *c == b'.').count();
-        if num_len == 0 || rest.as_bytes().get(num_len) != Some(&b'x') {
-            continue;
-        }
-        let after = rest.as_bytes().get(num_len + 1);
-        if !after.is_none_or(|c| matches!(c, b'.' | b'-' | b'_' | b'@')) {
-            continue;
-        }
-        if let Ok(v) = rest[..num_len].parse::<f32>()
-            && (1.0..=4.0).contains(&v)
-        {
-            found = v;
-        }
-    }
-    found
-}
-
-pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Vec<u8>>)> {
+/// Optimize one file, given its content (`data`, as read from `path`).
+pub fn optimize_one(path: &Path, data: Vec<u8>, st: &Settings) -> Result<(FileReport, Option<Vec<u8>>)> {
     let t0 = std::time::Instant::now();
-    let src = Source::load(path)?;
+    let src = Source::from_bytes(data)?;
     let (px, fmt, orig, meta) = (&src.pixels, src.format, &src.data, &src.meta);
-    if fmt == Format::Gif {
-        bail!("GIF is not supported yet");
-    }
-    if meta.cmyk {
-        bail!("CMYK JPEG is not supported (re-encoding to RGB would change its colors)");
-    }
-    // HDR AVIF is decoded to 8-bit code values that the metric reads as sRGB,
-    // so its scores would mean nothing; leave it alone.
-    if let Some([_, transfer @ (16 | 18), _]) = meta.cicp {
-        bail!("HDR AVIF (transfer characteristics {transfer}, PQ/HLG) is not supported");
-    }
-    if meta.gain_map {
-        bail!("{fmt:?} with an HDR gain map is not supported (re-encoding would drop the HDR version)");
-    }
-    // A gray (or other non-RGB) profile can't tag the RGB images the lossy
-    // encoders write: browsers ignore it there and the tones shift, while the
-    // metric only color-manages RGB profiles and sees nothing. PNG can still
-    // be recompressed losslessly (oxipng keeps the color type and profile).
-    let non_rgb_icc = meta.icc.as_deref().is_some_and(crate::metric::icc_is_non_rgb);
-    if non_rgb_icc && fmt != Format::Png {
-        bail!("{fmt:?} with a non-RGB (e.g. grayscale) ICC profile is not supported");
-    }
-    // Only the first frame is decoded, so lossy paths would drop animation.
-    // Animated PNG can still be recompressed losslessly; others are skipped.
-    if meta.animated && fmt != Format::Png {
-        bail!("animated {fmt:?} is not supported yet");
-    }
-    let dpr = st.dpr.unwrap_or_else(|| dpr_from_name(path));
+    let lossless_only = match meta.support(fmt) {
+        Support::Unsupported(why) => bail!("{why}"),
+        Support::LosslessOnly(_) => true,
+        Support::Full => st.lossless_only,
+    };
+    let dpr = st.dpr_for(path);
     let c = Constraints { target: st.target, full_res_floor: st.full_res_floor, butteraugli_max: st.butteraugli_max };
-    let reference = Reference::new(px, dpr, st.butteraugli_max.is_some(), meta.icc.as_deref())?;
+    let reference = Reference::for_source(&src, dpr, st.butteraugli_max.is_some())?;
     let out_meta = meta.for_output();
     let meta = &out_meta;
 
@@ -114,20 +66,19 @@ pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Ve
     // (codec, q, bytes, scores)
     let mut pool: Pool = Vec::new();
 
-    // WebP lossless at full effort takes minutes on large photos and never
-    // wins there, so for WebP it runs after the lossy search, and only if a
-    // fast lossless estimate says it could beat the best lossy result.
-    let lossless_after = fmt == Format::Webp;
-    if !lossless_after {
-        try_lossless(fmt, px, orig, meta, &mut candidates, &mut pool)?;
+    let lossless_last = codecs::lossless_runs_last(fmt);
+    if !lossless_last {
+        try_lossless(fmt, px, orig, meta, None, &mut candidates, &mut pool)?;
     }
-    let lossy = if meta.animated || st.lossless_only || non_rgb_icc {
-        vec![]
-    } else {
-        codecs::lossy_for(fmt, px, st.avif_speed, st.png_lossy)
-    };
+    let lossy = if lossless_only { vec![] } else { codecs::lossy_for(fmt, px, st.avif_speed, st.png_lossy) };
+    // An encoder that failed at every setting says nothing about the file:
+    // with no other candidate, report the error instead of recording "kept".
+    let mut failure = None;
     for codec in lossy {
         let o = search::search(codec.as_ref(), px, meta, &reference, &c, st.max_iters)?;
+        if failure.is_none() {
+            failure = o.all_failed().map(|e| format!("{}: {e}", o.codec));
+        }
         let (best_q, best_bytes) = match &o.best {
             Some((i, d)) => (Some(o.probes[*i].q), Some(d.len())),
             None => (None, None),
@@ -137,30 +88,12 @@ pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Ve
         }
         candidates.push(CandidateReport { codec: o.codec, probes: o.probes, best_q, best_bytes, millis: o.millis });
     }
-    if lossless_after && codecs::webp::is_lossless(orig) {
+    if lossless_last {
         let best_lossy = pool.iter().map(|(_, _, d, _)| d.len()).min();
-        let estimate = codecs::webp::lossless_estimate(px)?;
-        // Full effort typically lands 10-20% under the fastest-effort size.
-        if best_lossy.is_none_or(|b| (estimate as f64) * 0.8 < b as f64) {
-            try_lossless(fmt, px, orig, meta, &mut candidates, &mut pool)?;
-        } else {
-            candidates.push(CandidateReport {
-                codec: "lossless (skipped: fast estimate too large)",
-                probes: vec![],
-                best_q: None,
-                best_bytes: Some(estimate),
-                millis: 0,
-            });
-        }
+        try_lossless(fmt, px, orig, meta, best_lossy, &mut candidates, &mut pool)?;
     }
-
-    // An encoder that failed at every setting says nothing about the file:
-    // with no other candidate, report the error instead of recording "kept".
     if pool.is_empty()
-        && let Some(e) = candidates
-            .iter()
-            .filter(|c| !c.probes.is_empty() && c.probes.iter().all(|p| p.error.is_some()))
-            .find_map(|c| c.probes[0].error.as_ref().map(|e| format!("{}: {e}", c.codec)))
+        && let Some(e) = failure
     {
         bail!("{e}");
     }
@@ -200,21 +133,22 @@ fn try_lossless(
     px: &crate::pixels::Pixels,
     orig: &[u8],
     meta: &crate::meta::Metadata,
+    best_lossy: Option<usize>,
     candidates: &mut Vec<CandidateReport>,
     pool: &mut Pool,
 ) -> Result<()> {
     // The encode runs inside `codecs::lossless`, so time the whole call.
     let t = std::time::Instant::now();
-    if let Some(r) = codecs::lossless(fmt, px, orig, meta) {
-        let data = r?;
-        candidates.push(CandidateReport {
-            codec: "lossless",
-            probes: vec![],
-            best_q: None,
-            best_bytes: Some(data.len()),
-            millis: t.elapsed().as_millis(),
-        });
-        pool.push(("lossless", None, data, Scores { eff: 100.0, full: 100.0, butteraugli: Some(0.0) }));
+    let row = |codec, bytes, millis| CandidateReport { codec, probes: vec![], best_q: None, best_bytes: Some(bytes), millis };
+    match codecs::lossless(fmt, px, orig, meta, best_lossy)? {
+        Lossless::Encoded(data) => {
+            candidates.push(row("lossless", data.len(), t.elapsed().as_millis()));
+            pool.push(("lossless", None, data, Scores { eff: 100.0, full: 100.0, butteraugli: Some(0.0) }));
+        }
+        Lossless::Skipped { estimate } => {
+            candidates.push(row("lossless (skipped: fast estimate too large)", estimate, 0));
+        }
+        Lossless::NotApplicable => {}
     }
     Ok(())
 }
@@ -278,8 +212,8 @@ pub enum Item {
     Final(Status),
     /// Same content as an already-final file elsewhere (its manifest entry).
     Copy { from: String, entry: Entry },
-    /// Written (bytes in `data`).
-    Optimized { report: Box<FileReport>, data: Vec<u8> },
+    /// Written (bytes in `data`, whose SHA-256 is `sha256`).
+    Optimized { report: Box<FileReport>, data: Vec<u8>, sha256: String },
     /// Analyzed; not worth changing.
     Kept { report: Box<FileReport>, sha256: String },
     Failed(String),
@@ -295,14 +229,57 @@ pub struct FileResult {
     pub item: Item,
 }
 
-/// Run the pipeline over `files`. `overrides` applies command-line settings
+/// What to do with a file before any image work.
+pub enum Triage {
+    Ignored,
+    SkippedByConfig,
+    Final(Status),
+    Copy { from: String, entry: Entry },
+    /// Optimize it with these settings; `data` is its content.
+    Process { st: Settings, data: Vec<u8>, sha256: String },
+}
+
+/// Consult config and manifest for one file. `overrides` (command-line
+/// settings) apply on top of the config; files outside the repository
+/// (`in_repo` false) are never ignored by pattern nor looked up; `force`
+/// processes files the manifest calls final.
+pub fn triage(
+    path: &Path,
+    key: &str,
+    in_repo: bool,
+    cfg: &Config,
+    manifest: &Manifest,
+    overrides: &Overrides,
+    force: bool,
+) -> Result<Triage> {
+    if in_repo && cfg.is_ignored(key) {
+        return Ok(Triage::Ignored);
+    }
+    let mut st = cfg.resolve(key);
+    overrides.apply(&mut st);
+    if st.skip {
+        return Ok(Triage::SkippedByConfig);
+    }
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let sha256 = manifest::sha256_hex(&data);
+    if !force && in_repo {
+        match manifest.decide(key, &sha256) {
+            Decision::Unchanged(s) => return Ok(Triage::Final(s)),
+            Decision::CopyOf(from, entry) => return Ok(Triage::Copy { from, entry }),
+            Decision::Process => {}
+        }
+    }
+    Ok(Triage::Process { st, data, sha256 })
+}
+
+/// Run the pipeline over `files`. `overrides` (command-line settings) apply
 /// on top of the config for each file.
 pub fn process(
     files: &[PathBuf],
     root: &Path,
     cfg: &Config,
     manifest: &Manifest,
-    overrides: &(dyn Fn(&mut Settings) + Sync),
+    overrides: &Overrides,
     force: bool,
 ) -> Vec<FileResult> {
     files
@@ -312,28 +289,18 @@ pub fn process(
             let in_repo = rel.is_some();
             let key = rel.unwrap_or_else(|| f.display().to_string());
             let item = (|| -> Result<Item> {
-                let key = key.as_str();
-                if in_repo && cfg.is_ignored(key) {
-                    return Ok(Item::Ignored);
-                }
-                let mut st = cfg.resolve(key);
-                overrides(&mut st);
-                if st.skip {
-                    return Ok(Item::SkippedByConfig);
-                }
-                let data = std::fs::read(f).with_context(|| format!("reading {}", f.display()))?;
-                let sha = manifest::sha256_hex(&data);
-                if !force && in_repo {
-                    match manifest.decide(key, &sha) {
-                        Decision::Unchanged(s) => return Ok(Item::Final(s)),
-                        Decision::CopyOf(from, entry) => return Ok(Item::Copy { from, entry }),
-                        Decision::Process => {}
-                    }
-                }
-                let (report, out) = optimize_one(f, &st)?;
-                Ok(match (out, report.chosen.is_some()) {
-                    (Some(data), true) => Item::Optimized { report: Box::new(report), data },
-                    _ => Item::Kept { report: Box::new(report), sha256: sha },
+                Ok(match triage(f, &key, in_repo, cfg, manifest, overrides, force)? {
+                    Triage::Ignored => Item::Ignored,
+                    Triage::SkippedByConfig => Item::SkippedByConfig,
+                    Triage::Final(s) => Item::Final(s),
+                    Triage::Copy { from, entry } => Item::Copy { from, entry },
+                    Triage::Process { st, data, sha256 } => match optimize_one(f, data, &st)? {
+                        (report, Some(data)) if report.chosen.is_some() => {
+                            let sha256 = manifest::sha256_hex(&data);
+                            Item::Optimized { report: Box::new(report), data, sha256 }
+                        }
+                        (report, _) => Item::Kept { report: Box::new(report), sha256 },
+                    },
                 })
             })()
             .unwrap_or_else(|e| match e.downcast_ref::<crate::pixels::TooSmall>() {
@@ -349,20 +316,18 @@ pub fn process(
 pub fn record(manifest: &mut Manifest, results: &[FileResult]) {
     for r in results.iter().filter(|r| r.in_repo) {
         match &r.item {
-            Item::Optimized { report, data } => {
+            Item::Optimized { report, data, sha256 } => {
                 let c = report.chosen.as_ref().expect("optimized implies chosen");
                 manifest.files.insert(
                     r.key.clone(),
                     Entry {
-                        sha256: manifest::sha256_hex(data),
-                        bytes: data.len() as u64,
-                        status: Status::Optimized,
                         codec: Some(c.codec.to_string()),
                         q: c.q,
                         target: Some(report.constraints.target),
                         dpr: Some(report.dpr),
                         score: Some((c.scores.eff * 10.0).round() / 10.0),
                         original_bytes: Some(report.orig_bytes as u64),
+                        ..Entry::new(sha256.clone(), data.len() as u64, Status::Optimized)
                     },
                 );
             }
@@ -370,12 +335,9 @@ pub fn record(manifest: &mut Manifest, results: &[FileResult]) {
                 manifest.files.insert(
                     r.key.clone(),
                     Entry {
-                        sha256: sha256.clone(),
-                        bytes: report.orig_bytes as u64,
-                        status: Status::Kept,
                         target: Some(report.constraints.target),
                         dpr: Some(report.dpr),
-                        ..Entry::adopted(b"")
+                        ..Entry::new(sha256.clone(), report.orig_bytes as u64, Status::Kept)
                     },
                 );
             }
@@ -411,7 +373,7 @@ impl Totals {
                 Item::SkippedByConfig | Item::TooSmall(_) => t.skipped += 1,
                 Item::Final(_) | Item::Copy { .. } => t.already_final += 1,
                 Item::Failed(_) => t.failed += 1,
-                Item::Optimized { report, data } => {
+                Item::Optimized { report, data, .. } => {
                     t.optimized += 1;
                     t.bytes_before += report.orig_bytes as u64;
                     t.bytes_after += data.len() as u64;
@@ -426,33 +388,15 @@ impl Totals {
         t
     }
 
+    /// "N optimized, N kept, N already final, N not processed"
+    pub fn counts(&self) -> String {
+        format!(
+            "{} optimized, {} kept, {} already final, {} not processed",
+            self.optimized, self.kept, self.already_final, self.failed
+        )
+    }
+
     pub fn saved(&self) -> u64 {
         self.bytes_before.saturating_sub(self.bytes_after)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::dpr_from_name;
-    use std::path::Path;
-
-    #[test]
-    fn dpr_suffixes() {
-        for (name, dpr) in [
-            ("hero.png", 1.0),
-            ("hero@2x.png", 2.0),
-            ("hero@3x.webp", 3.0),
-            ("hero@1.5x.jpg", 1.5),
-            ("hero_2x.webp", 2.0),
-            ("banner--wide_2x.webp", 2.0),
-            ("card-img-3@2x-BWxbY6T8.jpg", 2.0),
-            ("name@2x__f1e52981.png", 2.0),
-            ("box_2xl.png", 1.0),
-            ("ratio_16x9.png", 1.0),
-            ("icon@10x.png", 1.0),
-            ("user@example.png", 1.0),
-        ] {
-            assert_eq!(dpr_from_name(Path::new(name)), dpr, "{name}");
-        }
     }
 }

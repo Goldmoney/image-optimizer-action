@@ -19,12 +19,21 @@
 use anyhow::{Context, Result, bail};
 use globset::{GlobSet, GlobSetBuilder};
 use serde::Deserialize;
-use std::path::Path;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PATH: &str = ".github/image-optimizer.yml";
 
-/// Accepted SSIMULACRA2 targets, wherever a target comes from.
-pub const TARGET_RANGE: std::ops::RangeInclusive<f64> = 30.0..=100.0;
+/// Accepted values, wherever a setting comes from (config file, command
+/// line, action inputs).
+pub const TARGET_RANGE: RangeInclusive<f64> = 30.0..=100.0;
+pub const FLOOR_RANGE: RangeInclusive<f64> = 0.0..=100.0;
+pub const BUTTERAUGLI_RANGE: RangeInclusive<f64> = 0.1..=20.0;
+pub const DPR_RANGE: RangeInclusive<f32> = 1.0..=4.0;
+/// Config file only: the command line also accepts negative values.
+pub const MIN_SAVINGS_PCT_RANGE: RangeInclusive<f64> = 0.0..=99.0;
+pub const AVIF_SPEED_RANGE: RangeInclusive<i32> = 0..=10;
+pub const MAX_ITERS_RANGE: RangeInclusive<usize> = 1..=100;
 
 /// Parse a target given on the command line or as an action input.
 pub fn parse_target(s: &str) -> Result<f64> {
@@ -33,6 +42,34 @@ pub fn parse_target(s: &str) -> Result<f64> {
         bail!("target must be between {} and {}, got {s}", TARGET_RANGE.start(), TARGET_RANGE.end());
     }
     Ok(v)
+}
+
+/// DPR from a density suffix in the file name: `@2x`, `_2x`, `@1.5x`, also
+/// when followed by a bundler hash (`name@2x-BWxbY6T8.png`). Last match wins.
+pub fn dpr_from_name(p: &Path) -> f32 {
+    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let b = name.as_bytes();
+    let mut found = 1.0;
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'@' && c != b'_' {
+            continue;
+        }
+        let rest = &name[i + 1..];
+        let num_len = rest.bytes().take_while(|c| c.is_ascii_digit() || *c == b'.').count();
+        if num_len == 0 || rest.as_bytes().get(num_len) != Some(&b'x') {
+            continue;
+        }
+        let after = rest.as_bytes().get(num_len + 1);
+        if !after.is_none_or(|c| matches!(c, b'.' | b'-' | b'_' | b'@')) {
+            continue;
+        }
+        if let Ok(v) = rest[..num_len].parse::<f32>()
+            && DPR_RANGE.contains(&v)
+        {
+            found = v;
+        }
+    }
+    found
 }
 
 /// Fully resolved settings for one file.
@@ -54,6 +91,18 @@ pub struct Settings {
     pub cdn_target: f64,
     /// DPR the CDN output is viewed at; None = from the file name.
     pub cdn_dpr: Option<f32>,
+}
+
+impl Settings {
+    /// DPR the file is viewed at: the configured one, else from its name.
+    pub fn dpr_for(&self, path: &Path) -> f32 {
+        self.dpr.unwrap_or_else(|| dpr_from_name(path))
+    }
+
+    /// DPR the CDN's output is viewed at.
+    pub fn cdn_dpr_for(&self, path: &Path) -> f32 {
+        self.cdn_dpr.unwrap_or_else(|| dpr_from_name(path))
+    }
 }
 
 impl Default for Settings {
@@ -87,6 +136,25 @@ pub enum Dpr {
 #[serde(rename_all = "lowercase")]
 pub enum AutoWord {
     Auto,
+}
+
+impl Dpr {
+    fn check(self, at: &str, name: &str) -> Result<()> {
+        if let Dpr::Number(d) = self
+            && !DPR_RANGE.contains(&d)
+        {
+            bail!("{at}: {name} must be between {} and {} (or \"auto\"), got {d}", DPR_RANGE.start(), DPR_RANGE.end());
+        }
+        Ok(())
+    }
+
+    /// The fixed DPR, or None for "from the file name".
+    fn resolve(self) -> Option<f32> {
+        match self {
+            Dpr::Number(d) => Some(d),
+            Dpr::Auto(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -129,6 +197,9 @@ pub struct Overrides {
     pub lossless_only: Option<bool>,
     pub skip: Option<bool>,
     pub cdn: Option<CdnOpts>,
+    /// Command line only (`--max-iters`); not a config key.
+    #[serde(skip)]
+    pub max_iters: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -160,7 +231,7 @@ pub struct Config {
     top: Overrides,
     ignore: GlobSet,
     rules: Vec<Rule>,
-    pub manifest: Option<String>,
+    manifest: Option<String>,
 }
 
 fn globset(patterns: &[String], what: &str) -> Result<GlobSet> {
@@ -176,54 +247,48 @@ fn globset(patterns: &[String], what: &str) -> Result<GlobSet> {
     Ok(b.build()?)
 }
 
+fn check_range<T: PartialOrd + std::fmt::Display>(at: &str, name: &str, v: Option<T>, r: &RangeInclusive<T>) -> Result<()> {
+    if let Some(v) = v
+        && !r.contains(&v)
+    {
+        bail!("{at}: {name} must be between {} and {}, got {v}", r.start(), r.end());
+    }
+    Ok(())
+}
+
 impl Overrides {
-    fn validate(&self, at: &str) -> Result<()> {
-        let range = |v: Option<f64>, lo: f64, hi: f64, name: &str| -> Result<()> {
-            if let Some(v) = v
-                && !(lo..=hi).contains(&v)
-            {
-                bail!("{at}: {name} must be between {lo} and {hi}, got {v}");
-            }
-            Ok(())
-        };
-        range(self.target, *TARGET_RANGE.start(), *TARGET_RANGE.end(), "target")?;
-        range(self.full_res_floor, 0.0, 100.0, "fullResFloor")?;
-        range(self.butteraugli_max, 0.1, 20.0, "butteraugliMax")?;
-        if let Some(Dpr::Number(d)) = self.dpr
-            && !(1.0..=4.0).contains(&d)
-        {
-            bail!("{at}: dpr must be between 1 and 4 (or \"auto\"), got {d}");
+    /// Check value ranges; `at` names the source in error messages.
+    pub fn validate(&self, at: &str) -> Result<()> {
+        check_range(at, "target", self.target, &TARGET_RANGE)?;
+        check_range(at, "fullResFloor", self.full_res_floor, &FLOOR_RANGE)?;
+        check_range(at, "butteraugliMax", self.butteraugli_max, &BUTTERAUGLI_RANGE)?;
+        if let Some(d) = self.dpr {
+            d.check(at, "dpr")?;
         }
         if let Some(m) = &self.min_savings {
-            range(m.percent, 0.0, 99.0, "minSavings.percent")?;
+            check_range(at, "minSavings.percent", m.percent, &MIN_SAVINGS_PCT_RANGE)?;
         }
-        if let Some(s) = self.avif.as_ref().and_then(|a| a.speed)
-            && !(0..=10).contains(&s)
-        {
-            bail!("{at}: avif.speed must be between 0 and 10, got {s}");
-        }
+        check_range(at, "avif.speed", self.avif.as_ref().and_then(|a| a.speed), &AVIF_SPEED_RANGE)?;
+        check_range(at, "maxIters", self.max_iters, &MAX_ITERS_RANGE)?;
         if let Some(c) = &self.cdn {
-            range(c.target, *TARGET_RANGE.start(), *TARGET_RANGE.end(), "cdn.target")?;
-            if let Some(Dpr::Number(d)) = c.dpr
-                && !(1.0..=4.0).contains(&d)
-            {
-                bail!("{at}: cdn.dpr must be between 1 and 4 (or \"auto\"), got {d}");
+            check_range(at, "cdn.target", c.target, &TARGET_RANGE)?;
+            if let Some(d) = c.dpr {
+                d.check(at, "cdn.dpr")?;
             }
         }
         Ok(())
     }
 
-    fn apply(&self, s: &mut Settings) {
+    /// Apply the settings that are set on top of `s`.
+    pub fn apply(&self, s: &mut Settings) {
         if let Some(v) = self.target {
             s.target = v;
         }
         if let Some(v) = self.full_res_floor {
             s.full_res_floor = v;
         }
-        match self.dpr {
-            Some(Dpr::Number(d)) => s.dpr = Some(d),
-            Some(Dpr::Auto(_)) => s.dpr = None,
-            None => {}
+        if let Some(d) = self.dpr {
+            s.dpr = d.resolve();
         }
         if let Some(v) = self.butteraugli_max {
             s.butteraugli_max = Some(v);
@@ -248,14 +313,15 @@ impl Overrides {
         if let Some(v) = self.skip {
             s.skip = v;
         }
+        if let Some(v) = self.max_iters {
+            s.max_iters = v;
+        }
         if let Some(c) = &self.cdn {
             if let Some(t) = c.target {
                 s.cdn_target = t;
             }
-            match c.dpr {
-                Some(Dpr::Number(d)) => s.cdn_dpr = Some(d),
-                Some(Dpr::Auto(_)) => s.cdn_dpr = None,
-                None => {}
+            if let Some(d) = c.dpr {
+                s.cdn_dpr = d.resolve();
             }
         }
     }
@@ -297,6 +363,25 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => Ok(Config::empty()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    /// The config for a repository: `explicit` (relative to `root`) must
+    /// exist; without it the default location is optional.
+    pub fn load_in(root: &Path, explicit: Option<&Path>) -> Result<Config> {
+        match explicit {
+            Some(p) => Config::load(&root.join(p), true),
+            None => Config::load(&root.join(DEFAULT_PATH), false),
+        }
+    }
+
+    /// Repository-relative manifest path: from the config, else the default.
+    pub fn manifest_rel(&self) -> &str {
+        self.manifest.as_deref().unwrap_or(crate::manifest::DEFAULT_PATH)
+    }
+
+    /// Manifest location: `explicit` (relative to `root`), else `manifest_rel`.
+    pub fn manifest_path(&self, root: &Path, explicit: Option<&Path>) -> PathBuf {
+        root.join(explicit.unwrap_or(Path::new(self.manifest_rel())))
     }
 
     pub fn is_ignored(&self, key: &str) -> bool {
@@ -385,6 +470,9 @@ rules:
         assert!(err("rules:\n  - paths: []\n    target: 70").contains("at least one pattern"));
         assert!(err("dpr: 9").contains("dpr must be between"));
         assert!(err("dpr: maybe").contains("invalid"));
+        assert!(err("cdn: { dpr: 0.5 }").contains("cdn.dpr must be between 1 and 4"));
+        // Command-line only.
+        assert!(err("maxIters: 4").contains("unknown field"));
         assert!(err("rules:\n  - paths: ['a/[']").contains("invalid pattern"));
     }
 
@@ -394,5 +482,25 @@ rules:
         let c = Config::load(Path::new("/nonexistent/image-optimizer.yml"), false).unwrap();
         assert_eq!(c.resolve("a.png"), Settings::default());
         assert!(Config::load(Path::new("/nonexistent/image-optimizer.yml"), true).is_err());
+    }
+
+    #[test]
+    fn dpr_suffixes() {
+        for (name, dpr) in [
+            ("hero.png", 1.0),
+            ("hero@2x.png", 2.0),
+            ("hero@3x.webp", 3.0),
+            ("hero@1.5x.jpg", 1.5),
+            ("hero_2x.webp", 2.0),
+            ("banner--wide_2x.webp", 2.0),
+            ("card-img-3@2x-BWxbY6T8.jpg", 2.0),
+            ("name@2x__f1e52981.png", 2.0),
+            ("box_2xl.png", 1.0),
+            ("ratio_16x9.png", 1.0),
+            ("icon@10x.png", 1.0),
+            ("user@example.png", 1.0),
+        ] {
+            assert_eq!(dpr_from_name(Path::new(name)), dpr, "{name}");
+        }
     }
 }

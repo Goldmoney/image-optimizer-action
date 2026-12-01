@@ -6,8 +6,7 @@ use libavif_sys as a;
 use std::ffi::CString;
 
 /// libavif + libaom with `tune=iq` (aom's still-image tune, optimized for
-/// SSIMULACRA2). 8-bit 4:4:4 so text/UI edges aren't chroma-smeared; the
-/// search will tell us whether 4:2:0 would be cheaper at equal score.
+/// SSIMULACRA2). 8-bit 4:4:4 so text/UI edges aren't chroma-smeared.
 pub struct Avif {
     pub speed: i32,
 }
@@ -16,6 +15,15 @@ struct Guard<T>(*mut T, unsafe extern "C" fn(*mut T));
 impl<T> Drop for Guard<T> {
     fn drop(&mut self) {
         unsafe { (self.1)(self.0) }
+    }
+}
+
+/// A decoder that uses aom for AV1 (the codec we encode with).
+unsafe fn decoder() -> Guard<a::avifDecoder> {
+    unsafe {
+        let dec = Guard(a::avifDecoderCreate(), a::avifDecoderDestroy);
+        (*dec.0).codecChoice = a::AVIF_CODEC_CHOICE_AOM;
+        dec
     }
 }
 
@@ -98,11 +106,11 @@ impl LossyCodec for Avif {
     }
 }
 
-/// ICC, orientation (from irot/imir) and animation flag of an AVIF file.
+/// ICC, orientation (from irot/imir), animation, color signaling, gain map
+/// and HDR transfer of an AVIF file.
 pub fn metadata(data: &[u8]) -> Result<Metadata> {
     unsafe {
-        let dec = Guard(a::avifDecoderCreate(), a::avifDecoderDestroy);
-        (*dec.0).codecChoice = a::AVIF_CODEC_CHOICE_AOM;
+        let dec = decoder();
         check(a::avifDecoderSetIOMemory(dec.0, data.as_ptr(), data.len()), "avif io")?;
         check(a::avifDecoderParse(dec.0), "avif parse")?;
         let d = &*dec.0;
@@ -119,6 +127,7 @@ pub fn metadata(data: &[u8]) -> Result<Metadata> {
             // Set by the parser when the file has a gain map (`tmap`), even
             // though only color and alpha are decoded.
             gain_map: !im.gainMap.is_null(),
+            hdr_transfer: matches!(im.transferCharacteristics, 16 | 18).then_some(im.transferCharacteristics),
             ..Default::default()
         })
     }
@@ -126,8 +135,7 @@ pub fn metadata(data: &[u8]) -> Result<Metadata> {
 
 pub fn decode(data: &[u8]) -> Result<Pixels> {
     unsafe {
-        let dec = Guard(a::avifDecoderCreate(), a::avifDecoderDestroy);
-        (*dec.0).codecChoice = a::AVIF_CODEC_CHOICE_AOM;
+        let dec = decoder();
         let image = Guard(a::avifImageCreateEmpty(), a::avifImageDestroy);
         check(a::avifDecoderReadMemory(dec.0, image.0, data.as_ptr(), data.len()), "avif decode")?;
         let mut rgb: a::avifRGBImage = std::mem::zeroed();

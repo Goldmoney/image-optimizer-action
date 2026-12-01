@@ -3,7 +3,7 @@
 //! variant, plus a small context thumbnail and full-image scores.
 
 use crate::codecs::webp;
-use crate::metric::{Reference, Scores, resample_area, to_linear};
+use crate::metric::{Reference, Scores, linearize, resample_area};
 use crate::pixels::Pixels;
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
@@ -72,7 +72,7 @@ fn worst_window(a: &Pixels, b: &Pixels, w: usize, h: usize) -> (usize, usize) {
 fn thumbnail(px: &Pixels, max_w: usize) -> (Pixels, f32) {
     let scale = (max_w as f32 / px.width as f32).min(1.0);
     let (ow, oh) = (((px.width as f32) * scale).round() as usize, ((px.height as f32) * scale).round() as usize);
-    let lin = resample_area(&to_linear(px, 1.0), px.width, px.height, ow, oh);
+    let lin = resample_area(&linearize(px, 1.0, None), px.width, px.height, ow, oh);
     let enc = |v: f32| {
         let v = v.clamp(0.0, 1.0);
         let s = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
@@ -94,7 +94,7 @@ pub fn run(
     std::fs::create_dir_all(out)?;
     let src = crate::pixels::Source::load(original)?;
     let (orig, orig_data) = (&src.pixels, &src.data);
-    let reference = Reference::new(orig, dpr, false, src.meta.icc.as_deref())?;
+    let reference = Reference::for_source(&src, dpr, false)?;
     let loaded: Vec<(String, Pixels, usize, Option<Vec<u8>>)> = variants
         .iter()
         .map(|(l, p)| {
@@ -117,7 +117,7 @@ pub fn run(
     };
     let original_crop = save("original.webp", &crop(orig, x, y, w, h))?;
     let (th, scale) = thumbnail(orig, 640);
-    let thumb = format!("thumb.webp");
+    let thumb = "thumb.webp".to_string();
     std::fs::write(out.join(&thumb), crate::codecs::LossyCodec::encode(&webp::WebpLossy::default(), &th, 82.0, &Default::default())?)?;
 
     let mut metas = Vec::new();

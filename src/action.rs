@@ -10,7 +10,7 @@
 //! the merge commit `actions/checkout` uses for pull requests) and are
 //! signed by GitHub when made with GITHUB_TOKEN.
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Overrides};
 use crate::github::{self, GitHub};
 use crate::manifest::{self, Manifest};
 use crate::report;
@@ -112,12 +112,9 @@ struct Ctx {
 pub fn run() -> Result<()> {
     let inp = Inputs::from_env()?;
     let root = PathBuf::from(env("GITHUB_WORKSPACE")?);
-    let cfg = match &inp.config {
-        Some(p) => Config::load(&root.join(p), true)?,
-        None => Config::load(&root.join(config::DEFAULT_PATH), false)?,
-    };
-    let manifest_rel = cfg.manifest.clone().unwrap_or_else(|| manifest::DEFAULT_PATH.to_string());
-    let manifest = Manifest::load(&root.join(&manifest_rel))?;
+    let cfg = Config::load_in(&root, inp.config.as_deref())?;
+    let manifest_rel = cfg.manifest_rel().to_string();
+    let manifest = Manifest::load(&cfg.manifest_path(&root, None))?;
     let api = std::env::var("GITHUB_API_URL").unwrap_or_else(|_| "https://api.github.com".into());
     let gh = GitHub::new(&api, &inp.token, &env("GITHUB_REPOSITORY")?);
     let event_name = env("GITHUB_EVENT_NAME")?;
@@ -145,12 +142,8 @@ fn scan(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 }
 
 fn optimize(ctx: &Ctx, files: &[PathBuf]) -> Vec<FileResult> {
-    let target = ctx.inp.target;
-    run::process(files, &ctx.root, &ctx.cfg, &ctx.manifest, &move |s| {
-        if let Some(t) = target {
-            s.target = t;
-        }
-    }, false)
+    let overrides = Overrides { target: ctx.inp.target, ..Default::default() };
+    run::process(files, &ctx.root, &ctx.cfg, &ctx.manifest, &overrides, false)
 }
 
 /// Default target for the report header.
@@ -172,7 +165,7 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         // Files the PR adds or changes (added, modified, renamed, copied).
         let files: Vec<PathBuf> = ctx
             .gh
-            .paginate(&format!("/repos/{}/pulls/{number}/files?per_page=100", ctx.gh.repo), 30)?
+            .paginate(&ctx.gh.repo_path(&format!("pulls/{number}/files?per_page=100")), 30)?
             .iter()
             .filter(|f| f["status"].as_str() != Some("removed"))
             .filter_map(|f| f["filename"].as_str())
@@ -184,7 +177,7 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
     };
     // Results are committed on top of the PR head, not of the checkout (a
     // merge commit by default, the base branch under pull_request_target).
-    let files = committed_files(ctx, candidates, head_sha)?;
+    let (files, tree) = committed_files(ctx, candidates, head_sha)?;
     let results = optimize(ctx, &files);
     log_results(&results);
 
@@ -200,31 +193,28 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         note = Some(format!(
             "This pull request comes from a fork, so the action can't push to it. To apply these results, run \
              `imgopt optimize --in-place {}` locally, or push the branch to this repository.",
-            changed.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" ")
+            changed.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" ")
         ));
     } else if !ctx.inp.commit {
-        note = Some("Commits are disabled (`commit: false`); nothing was changed.".into());
+        note = Some(COMMITS_DISABLED.into());
     } else {
         let mut head_manifest = read_manifest_at(ctx, head_sha)?;
         head_manifest.files.extend(delta.files);
+        let manifest_bytes = head_manifest.to_string().into_bytes();
         let mut files = changed.clone();
-        files.push((ctx.manifest_rel.clone(), head_manifest.to_string().into_bytes()));
-        let msg = if changed.is_empty() { "Record image optimizer results".to_string() } else { ctx.inp.commit_message.clone() };
-        let sha = commit(ctx, head_sha, &files, &msg)?;
+        files.push((ctx.manifest_rel.as_str(), manifest_bytes.as_slice()));
+        let msg = if changed.is_empty() { "Record image optimizer results" } else { ctx.inp.commit_message.as_str() };
+        let sha = commit(ctx, head_sha, &tree, &files, msg)?;
         let moved = "The branch moved while the action was running, so nothing was committed. \
                      The next run on the new head will pick these files up.";
         // A non-force update only rejects non-fast-forwards: if the branch was
         // reset to an ancestor of head_sha (commits removed with a force push),
         // our commit would put them back. Check the branch still points at
         // head_sha first.
-        let current = ctx.gh.get_opt(&format!("/repos/{}/git/ref/heads/{}", ctx.gh.repo, encode_path(head_ref)))?;
-        if current.as_ref().and_then(|c| c["object"]["sha"].as_str()) != Some(head_sha) {
+        if branch_sha(ctx, head_ref)?.as_deref() != Some(head_sha) {
             note = Some(moved.into());
         } else {
-            match ctx.gh.patch(
-                &format!("/repos/{}/git/refs/heads/{}", ctx.gh.repo, encode_path(head_ref)),
-                &json!({ "sha": sha, "force": false }),
-            ) {
+            match ctx.gh.patch(&ref_path(ctx, head_ref), &json!({ "sha": sha, "force": false })) {
                 Ok(_) => committed = Some(sha),
                 Err(e) if github::status_of(&e) == Some(422) => note = Some(moved.into()),
                 Err(e) => return Err(e).context(permissions_hint()),
@@ -232,9 +222,9 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         }
         if let Some(sha) = &committed {
             note = Some(if changed.is_empty() {
-                format!("Recorded the results in `{}` ({}).", ctx.manifest_rel, &sha[..7])
+                format!("Recorded the results in `{}` ({}).", ctx.manifest_rel, short(sha))
             } else {
-                format!("Committed the optimized files to `{head_ref}` ({}).", &sha[..7])
+                format!("Committed the optimized files to `{head_ref}` ({}).", short(sha))
             });
         }
     }
@@ -269,7 +259,7 @@ fn full_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         if *branch == base_branch {
             bail!("the `branch` input ({branch}) must not be the branch being optimized: it is force-updated");
         }
-        let prs = ctx.gh.get(&format!("/repos/{}/pulls?state=open&head={}:{}", ctx.gh.repo, owner, encode_path(branch)))?;
+        let prs = ctx.gh.get(&ctx.gh.repo_path(&format!("pulls?state=open&head={owner}:{}", encode_path(branch))))?;
         open = prs.as_array().cloned().unwrap_or_default();
         if let Some(other) = open.iter().find_map(|p| p["base"]["ref"].as_str().filter(|b| *b != base_branch)) {
             bail!(
@@ -279,7 +269,7 @@ fn full_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         }
     }
 
-    let files = committed_files(ctx, scan(ctx)?, &base_sha)?;
+    let (files, tree) = committed_files(ctx, scan(ctx)?, &base_sha)?;
     let results = optimize(ctx, &files);
     log_results(&results);
 
@@ -294,18 +284,17 @@ fn full_flow(ctx: &Ctx, event: &Value) -> Result<()> {
     if !manifest_changed {
         // Nothing new.
     } else if !ctx.inp.commit {
-        note = Some("Commits are disabled (`commit: false`); nothing was changed.".to_string());
+        note = Some(COMMITS_DISABLED.to_string());
     } else {
+        let manifest_bytes = manifest.to_string().into_bytes();
         let mut files = changed.clone();
-        files.push((ctx.manifest_rel.clone(), manifest.to_string().into_bytes()));
-        let sha = commit(ctx, &base_sha, &files, &ctx.inp.commit_message)?;
-        let ref_path = format!("/repos/{}/git/refs/heads/{}", ctx.gh.repo, encode_path(branch));
-        let exists = ctx.gh.get_opt(&format!("/repos/{}/git/ref/heads/{}", ctx.gh.repo, encode_path(branch)))?.is_some();
-        if exists {
-            ctx.gh.patch(&ref_path, &json!({ "sha": sha, "force": true })).context(permissions_hint())?;
+        files.push((ctx.manifest_rel.as_str(), manifest_bytes.as_slice()));
+        let sha = commit(ctx, &base_sha, &tree, &files, &ctx.inp.commit_message)?;
+        if branch_sha(ctx, branch)?.is_some() {
+            ctx.gh.patch(&ref_path(ctx, branch), &json!({ "sha": sha, "force": true })).context(permissions_hint())?;
         } else {
             ctx.gh
-                .post(&format!("/repos/{}/git/refs", ctx.gh.repo), &json!({ "ref": format!("refs/heads/{branch}"), "sha": sha }))
+                .post(&ctx.gh.repo_path("git/refs"), &json!({ "ref": format!("refs/heads/{branch}"), "sha": sha }))
                 .context(permissions_hint())?;
         }
         committed = Some(sha);
@@ -313,12 +302,12 @@ fn full_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         let pr = match open.first() {
             Some(pr) => {
                 let n = pr["number"].as_u64().unwrap_or_default();
-                ctx.gh.patch(&format!("/repos/{}/pulls/{n}", ctx.gh.repo), &json!({ "body": md }))?
+                ctx.gh.patch(&ctx.gh.repo_path(&format!("pulls/{n}")), &json!({ "body": md }))?
             }
             None => ctx
                 .gh
                 .post(
-                    &format!("/repos/{}/pulls", ctx.gh.repo),
+                    &ctx.gh.repo_path("pulls"),
                     &json!({ "title": ctx.inp.commit_message, "head": branch, "base": base_branch, "body": md }),
                 )
                 .context(
@@ -342,15 +331,41 @@ fn full_flow(ctx: &Ctx, event: &Value) -> Result<()> {
 
 /// Optimized files to commit. Files outside the repository (their key is a
 /// filesystem path, e.g. a non-UTF-8 name) can't be tree entries.
-fn changed_files(results: &[FileResult]) -> Vec<(String, Vec<u8>)> {
+fn changed_files(results: &[FileResult]) -> Vec<(&str, &[u8])> {
     results
         .iter()
         .filter(|r| r.in_repo)
         .filter_map(|r| match &r.item {
-            Item::Optimized { data, .. } => Some((r.key.clone(), data.clone())),
+            Item::Optimized { data, .. } => Some((r.key.as_str(), data.as_slice())),
             _ => None,
         })
         .collect()
+}
+
+const COMMITS_DISABLED: &str = "Commits are disabled (`commit: false`); nothing was changed.";
+
+/// Abbreviated commit id for messages.
+fn short(sha: &str) -> &str {
+    &sha[..7.min(sha.len())]
+}
+
+/// API path of a branch's ref, for updates.
+fn ref_path(ctx: &Ctx, branch: &str) -> String {
+    ctx.gh.repo_path(&format!("git/refs/heads/{}", encode_path(branch)))
+}
+
+/// The commit a branch points at (None: no such branch).
+fn branch_sha(ctx: &Ctx, branch: &str) -> Result<Option<String>> {
+    let r = ctx.gh.get_opt(&ctx.gh.repo_path(&format!("git/ref/heads/{}", encode_path(branch))))?;
+    Ok(r.map(|r| r["object"]["sha"].as_str().unwrap_or_default().to_string()))
+}
+
+/// The tree of a commit.
+fn tree_of(ctx: &Ctx, commit: &str) -> Result<String> {
+    Ok(ctx.gh.get(&ctx.gh.repo_path(&format!("git/commits/{commit}")))?["tree"]["sha"]
+        .as_str()
+        .with_context(|| format!("commit {commit} without a tree"))?
+        .to_string())
 }
 
 /// Keep the files whose checkout content is the blob committed at `commit`,
@@ -358,17 +373,13 @@ fn changed_files(results: &[FileResult]) -> Vec<(String, Vec<u8>)> {
 /// generated files, symlinks, Git LFS files (pointers, or their downloaded
 /// content), and files a different checkout holds in another version (e.g.
 /// the base branch's, under `pull_request_target` or for a PR branch that is
-/// behind its base).
-fn committed_files(ctx: &Ctx, files: Vec<PathBuf>, commit: &str) -> Result<Vec<PathBuf>> {
-    let repo = &ctx.gh.repo;
-    let tree = ctx.gh.get(&format!("/repos/{repo}/git/commits/{commit}"))?["tree"]["sha"]
-        .as_str()
-        .context("commit without a tree")?
-        .to_string();
-    let listing = ctx.gh.get(&format!("/repos/{repo}/git/trees/{tree}?recursive=1"))?;
+/// behind its base). Also returns the commit's tree.
+fn committed_files(ctx: &Ctx, files: Vec<PathBuf>, commit: &str) -> Result<(Vec<PathBuf>, String)> {
+    let tree = tree_of(ctx, commit)?;
+    let listing = ctx.gh.get(&ctx.gh.repo_path(&format!("git/trees/{tree}?recursive=1")))?;
     if listing["truncated"].as_bool() == Some(true) {
         println!("::warning::The repository tree is too large to list, so the checkout can't be compared with {commit}");
-        return Ok(files);
+        return Ok((files, tree));
     }
     // Regular files only: symlinks (120000) and submodules are left alone.
     let blobs: std::collections::HashMap<&str, &str> = listing["tree"]
@@ -412,11 +423,11 @@ fn committed_files(ctx: &Ctx, files: Vec<PathBuf>, commit: &str) -> Result<Vec<P
             "::warning::Skipped {} image(s) whose checkout content isn't the version at {}: {} \
              (Git LFS content, or a checkout of another commit, e.g. the base branch under pull_request_target)",
             differ.len(),
-            &commit[..7.min(commit.len())],
+            short(commit),
             list(&differ)
         );
     }
-    Ok(keep)
+    Ok((keep, tree))
 }
 
 /// Git's object id for a blob with this content.
@@ -446,26 +457,26 @@ fn permissions_hint() -> &'static str {
 
 /// Manifest as committed at `sha` (empty if the file doesn't exist there).
 fn read_manifest_at(ctx: &Ctx, sha: &str) -> Result<Manifest> {
-    let path = format!("/repos/{}/contents/{}?ref={sha}", ctx.gh.repo, encode_path(&ctx.manifest_rel));
+    let path = ctx.gh.repo_path(&format!("contents/{}?ref={sha}", encode_path(&ctx.manifest_rel)));
     let Some(meta) = ctx.gh.get_opt(&path)? else { return Ok(Manifest::default()) };
     // The contents API omits `content` for files over 1 MB; fall back to the blob API.
     let b64 = match meta["content"].as_str().filter(|c| !c.is_empty()) {
         Some(c) => c.to_string(),
         None => {
             let blob_sha = meta["sha"].as_str().context("manifest: no content and no sha")?;
-            ctx.gh.get(&format!("/repos/{}/git/blobs/{blob_sha}", ctx.gh.repo))?["content"]
+            ctx.gh.get(&ctx.gh.repo_path(&format!("git/blobs/{blob_sha}")))?["content"]
                 .as_str()
                 .context("manifest blob without content")?
                 .to_string()
         }
     };
     let bytes = B64.decode(b64.replace(['\n', '\r'], "")).context("decoding the manifest")?;
-    Manifest::parse(&String::from_utf8(bytes)?, &format!("{} at {}", ctx.manifest_rel, &sha[..7.min(sha.len())]))
+    Manifest::parse(&String::from_utf8(bytes)?, &format!("{} at {}", ctx.manifest_rel, short(sha)))
 }
 
-/// Create one commit with `files` (repo path, content) on top of `parent`.
-fn commit(ctx: &Ctx, parent: &str, files: &[(String, Vec<u8>)], message: &str) -> Result<String> {
-    let repo = &ctx.gh.repo;
+/// Create one commit with `files` (repo path, content) on top of `parent`,
+/// whose tree is `base_tree`.
+fn commit(ctx: &Ctx, parent: &str, base_tree: &str, files: &[(&str, &[u8])], message: &str) -> Result<String> {
     let mut tree = Vec::new();
     for (i, (path, data)) in files.iter().enumerate() {
         // GitHub asks for a second between write requests when making many
@@ -475,20 +486,16 @@ fn commit(ctx: &Ctx, parent: &str, files: &[(String, Vec<u8>)], message: &str) -
         }
         let blob = ctx
             .gh
-            .post(&format!("/repos/{repo}/git/blobs"), &json!({ "content": B64.encode(data), "encoding": "base64" }))
+            .post(&ctx.gh.repo_path("git/blobs"), &json!({ "content": B64.encode(data), "encoding": "base64" }))
             .context(permissions_hint())?;
         // A null sha in a tree entry deletes the path: never send one.
         let sha = blob["sha"].as_str().with_context(|| format!("blob for {path} created without a sha"))?;
         tree.push(json!({ "path": path, "mode": "100644", "type": "blob", "sha": sha }));
     }
-    let base_tree = ctx.gh.get(&format!("/repos/{repo}/git/commits/{parent}"))?["tree"]["sha"]
-        .as_str()
-        .context("parent commit has no tree")?
-        .to_string();
-    let t = ctx.gh.post(&format!("/repos/{repo}/git/trees"), &json!({ "base_tree": base_tree, "tree": tree }))?;
+    let t = ctx.gh.post(&ctx.gh.repo_path("git/trees"), &json!({ "base_tree": base_tree, "tree": tree }))?;
     let t = t["sha"].as_str().context("tree created without a sha")?;
     let c = ctx.gh.post(
-        &format!("/repos/{repo}/git/commits"),
+        &ctx.gh.repo_path("git/commits"),
         &json!({ "message": message, "tree": t, "parents": [parent] }),
     )?;
     Ok(c["sha"].as_str().context("commit without sha")?.to_string())
@@ -497,13 +504,12 @@ fn commit(ctx: &Ctx, parent: &str, files: &[(String, Vec<u8>)], message: &str) -
 /// Create or update our single PR comment. Failures only warn: fork PRs get
 /// a read-only token, and the job summary carries the same report.
 fn upsert_comment(ctx: &Ctx, number: u64, body: &str, fork: bool) {
-    let repo = &ctx.gh.repo;
     let result = (|| -> Result<()> {
-        let comments = ctx.gh.paginate(&format!("/repos/{repo}/issues/{number}/comments?per_page=100"), 20)?;
+        let comments = ctx.gh.paginate(&ctx.gh.repo_path(&format!("issues/{number}/comments?per_page=100")), 20)?;
         let ours = comments.iter().find(|c| c["body"].as_str().is_some_and(|b| b.contains(report::MARKER)));
         match ours.and_then(|c| c["id"].as_u64()) {
-            Some(id) => ctx.gh.patch(&format!("/repos/{repo}/issues/comments/{id}"), &json!({ "body": body }))?,
-            None => ctx.gh.post(&format!("/repos/{repo}/issues/{number}/comments"), &json!({ "body": body }))?,
+            Some(id) => ctx.gh.patch(&ctx.gh.repo_path(&format!("issues/comments/{id}")), &json!({ "body": body }))?,
+            None => ctx.gh.post(&ctx.gh.repo_path(&format!("issues/{number}/comments")), &json!({ "body": body }))?,
         };
         Ok(())
     })();
@@ -518,7 +524,7 @@ fn log_results(results: &[FileResult]) {
         match &r.item {
             // Keys are quoted ({:?}) so a crafted file name can't start a line
             // with a workflow command.
-            Item::Optimized { report, data } => println!(
+            Item::Optimized { report, data, .. } => println!(
                 "{:?}: {} → {}",
                 r.key,
                 report::size(report.orig_bytes as u64),
@@ -552,14 +558,7 @@ fn write_outputs(results: &[FileResult], commit: Option<&str>, pr: Option<&str>)
     if let Some(u) = pr {
         s += &format!("pull-request-url={u}\n");
     }
-    println!(
-        "{} optimized, {} kept, {} already final, {} not processed; saved {}",
-        t.optimized,
-        t.kept,
-        t.already_final,
-        t.failed,
-        report::size(t.saved())
-    );
+    println!("{}; saved {}", t.counts(), report::size(t.saved()));
     append("GITHUB_OUTPUT", &s)
 }
 

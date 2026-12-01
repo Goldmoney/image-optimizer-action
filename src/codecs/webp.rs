@@ -207,19 +207,13 @@ fn mux(webp: Vec<u8>, meta: &Metadata) -> Result<Vec<u8>> {
 
 /// True if the RIFF container holds a VP8L (lossless) bitstream.
 pub fn is_lossless(data: &[u8]) -> bool {
-    let mut i = 12;
-    while i + 8 <= data.len() {
-        let fourcc = &data[i..i + 4];
-        if fourcc == b"VP8L" {
-            return true;
-        }
-        if fourcc == b"VP8 " {
-            return false;
-        }
-        let len = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap()) as usize;
-        i += 8 + len + (len & 1);
-    }
-    false
+    crate::meta::riff_chunks(data)
+        .find_map(|(t, _)| match &t {
+            b"VP8L" => Some(true),
+            b"VP8 " => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -227,15 +221,7 @@ mod tests {
     use super::*;
 
     fn image(alpha: bool) -> Pixels {
-        let (w, h) = (97, 61);
-        let mut v = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let a = if alpha && (x + y) % 7 == 0 { (x * 3) as u8 } else { 255 };
-                v.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, ((x ^ y) * 4) as u8, a]);
-            }
-        }
-        Pixels::new(w, h, v)
+        crate::pixels::test_image(97, 61, |x, y| if alpha && (x + y) % 7 == 0 { (x * 3) as u8 } else { 255 })
     }
 
     #[test]

@@ -18,8 +18,8 @@ use clap::{Parser, Subcommand};
 use metric::{Reference, Scores};
 use pixels::{Format, Source};
 use rayon::prelude::*;
-use config::{Config, Settings};
-use run::{FileReport, Item, collect_images, dpr_from_name, expand, optimize_one};
+use config::{Config, Overrides, Settings, dpr_from_name};
+use run::{FileReport, Item, collect_images, expand, optimize_one};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -38,10 +38,10 @@ struct Opts {
     #[arg(long, value_parser = target_arg)]
     target: Option<f64>,
     /// Minimum full-resolution SSIMULACRA2 (only used when DPR > 1).
-    #[arg(long, value_parser = |s: &str| ranged(s, 0.0, 100.0))]
+    #[arg(long, value_parser = |s: &str| ranged(s, config::FLOOR_RANGE))]
     full_res_floor: Option<f64>,
     /// Device pixel ratio; default: from @2x/_2x filename suffix, else 1.
-    #[arg(long, value_parser = |s: &str| ranged(s, 1.0f32, 4.0))]
+    #[arg(long, value_parser = |s: &str| ranged(s, config::DPR_RANGE))]
     dpr: Option<f32>,
     /// Also require Butteraugli max-norm ≤ this (at effective scale).
     #[arg(long)]
@@ -52,10 +52,10 @@ struct Opts {
     /// ... and at least this many bytes.
     #[arg(long)]
     min_savings_bytes: Option<u64>,
-    #[arg(long, value_parser = |s: &str| ranged(s, 1usize, 100))]
+    #[arg(long, value_parser = |s: &str| ranged(s, config::MAX_ITERS_RANGE))]
     max_iters: Option<usize>,
     /// libaom speed (0 slowest/best .. 10 fastest).
-    #[arg(long, value_parser = |s: &str| ranged(s, 0i32, 10))]
+    #[arg(long, value_parser = |s: &str| ranged(s, config::AVIF_SPEED_RANGE))]
     avif_speed: Option<i32>,
     /// Only lossless recompression (e.g. for files a CDN re-encodes anyway).
     #[arg(long)]
@@ -63,41 +63,35 @@ struct Opts {
 }
 
 impl Opts {
-    fn apply(&self, s: &mut Settings) {
-        if let Some(v) = self.target {
-            s.target = v;
+    /// The flags as config overrides, checked against the config file's
+    /// ranges (a typo would otherwise be recorded in the manifest as a final
+    /// decision). One exception: `--min-savings-pct` may be negative (accept
+    /// results up to that much larger than the original, for experiments),
+    /// which the config file doesn't allow.
+    fn overrides(&self) -> Result<Overrides> {
+        let mut o = Overrides {
+            target: self.target,
+            full_res_floor: self.full_res_floor,
+            dpr: self.dpr.map(config::Dpr::Number),
+            butteraugli_max: self.butteraugli_max,
+            min_savings: self.min_savings_bytes.map(|b| config::MinSavings { percent: None, bytes: Some(b) }),
+            avif: self.avif_speed.map(|s| config::AvifOpts { speed: Some(s) }),
+            lossless_only: self.lossless_only.then_some(true),
+            max_iters: self.max_iters,
+            ..Default::default()
+        };
+        o.validate("command line")?;
+        if let Some(p) = self.min_savings_pct {
+            o.min_savings.get_or_insert_with(Default::default).percent = Some(p);
         }
-        if let Some(v) = self.full_res_floor {
-            s.full_res_floor = v;
-        }
-        if self.dpr.is_some() {
-            s.dpr = self.dpr;
-        }
-        if self.butteraugli_max.is_some() {
-            s.butteraugli_max = self.butteraugli_max;
-        }
-        if let Some(v) = self.min_savings_pct {
-            s.min_savings_pct = v;
-        }
-        if let Some(v) = self.min_savings_bytes {
-            s.min_savings_bytes = v;
-        }
-        if let Some(v) = self.max_iters {
-            s.max_iters = v;
-        }
-        if let Some(v) = self.avif_speed {
-            s.avif_speed = v;
-        }
-        if self.lossless_only {
-            s.lossless_only = true;
-        }
+        Ok(o)
     }
 
     /// Settings without a config file (bench, crops).
-    fn settings(&self) -> Settings {
+    fn settings(&self) -> Result<Settings> {
         let mut s = Settings::default();
-        self.apply(&mut s);
-        s
+        self.overrides()?.apply(&mut s);
+        Ok(s)
     }
 }
 
@@ -115,24 +109,12 @@ struct ManifestArgs {
 }
 
 impl ManifestArgs {
-    fn under_root(&self, p: &Path) -> PathBuf {
-        if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) }
-    }
-
     fn config(&self) -> Result<Config> {
-        match &self.config {
-            Some(p) => Config::load(&self.under_root(p), true),
-            None => Config::load(&self.root.join(config::DEFAULT_PATH), false),
-        }
+        Config::load_in(&self.root, self.config.as_deref())
     }
 
     fn path_with(&self, cfg: &Config) -> PathBuf {
-        let p = self
-            .manifest
-            .clone()
-            .or_else(|| cfg.manifest.as_ref().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(manifest::DEFAULT_PATH));
-        self.under_root(&p)
+        cfg.manifest_path(&self.root, self.manifest.as_deref())
     }
 }
 
@@ -227,8 +209,8 @@ enum Cmd {
         #[arg(long)]
         original: PathBuf,
         /// LABEL=PATH, repeatable.
-        #[arg(long = "variant")]
-        variants: Vec<String>,
+        #[arg(long = "variant", value_parser = pair_arg)]
+        variants: Vec<(String, PathBuf)>,
         /// Variant whose difference from the original picks the crop.
         #[arg(long)]
         guide: String,
@@ -256,8 +238,8 @@ enum Cmd {
         /// Real third-party outputs to compare against, as NAME=DIR. DIR must
         /// mirror the corpus layout (same relative paths). Repeatable.
         /// Without it, calibre defaults are emulated with our encoders.
-        #[arg(long = "baseline")]
-        baselines: Vec<String>,
+        #[arg(long = "baseline", value_parser = pair_arg)]
+        baselines: Vec<(String, PathBuf)>,
         /// Also run one search per file whose target is the effective score
         /// this baseline achieved (bytes at equal quality).
         #[arg(long)]
@@ -274,11 +256,12 @@ fn run_optimize(
     force: bool,
     json: bool,
 ) -> Result<()> {
+    let overrides = opts.overrides()?;
     let files = expand(&files)?;
     let cfg = m.config()?;
     let mpath = m.path_with(&cfg);
     let manifest = manifest::Manifest::load(&mpath)?;
-    let results = run::process(&files, &m.root, &cfg, &manifest, &|s| opts.apply(s), force);
+    let results = run::process(&files, &m.root, &cfg, &manifest, &overrides, force);
 
     // Write everything and save the manifest before printing: a failed write
     // or a closed stdout (`| head` makes println! panic) must not leave
@@ -343,11 +326,8 @@ fn run_optimize(
     let t = run::Totals::of(&results);
     let extra = |n: usize, what: &str| if n > 0 { format!(", {n} {what}") } else { String::new() };
     eprintln!(
-        "{} optimized, {} kept, {} already final, {} not processed{}{}; {:.1} KB → {:.1} KB{}",
-        t.optimized,
-        t.kept,
-        t.already_final,
-        t.failed,
+        "{}{}{}; {:.1} KB → {:.1} KB{}",
+        t.counts(),
         extra(t.skipped, "skipped"),
         extra(t.ignored, "ignored"),
         t.bytes_before as f64 / 1024.0,
@@ -382,12 +362,10 @@ struct Baseline {
 
 /// Score third-party outputs (or, with no dirs, our emulation of calibre's
 /// fixed-quality defaults) against the original.
-fn baselines(path: &Path, rel: &Path, dirs: &[(String, PathBuf)], opts: &Opts) -> Result<Vec<Baseline>> {
+fn baselines(path: &Path, rel: &Path, dirs: &[(String, PathBuf)], st: &Settings) -> Result<Vec<Baseline>> {
     let src = Source::load(path)?;
     let (px, fmt) = (&src.pixels, src.format);
-    let st = opts.settings();
-    let dpr = st.dpr.unwrap_or_else(|| dpr_from_name(path));
-    let r = Reference::new(px, dpr, st.butteraugli_max.is_some(), src.meta.icc.as_deref())?;
+    let r = Reference::for_source(&src, st.dpr_for(path), st.butteraugli_max.is_some())?;
     let mut out = Vec::new();
     if dirs.is_empty() {
         if let Some((codec, q)) = codecs::calibre_baseline(fmt, px, st.avif_speed) {
@@ -408,7 +386,7 @@ fn main() -> Result<()> {
         Cmd::Score { original, distorted, dpr, butteraugli } => {
             let a = Source::load(&original)?;
             let b = Source::load(&distorted)?;
-            let r = Reference::new(&a.pixels, dpr, butteraugli, a.meta.icc.as_deref())?;
+            let r = Reference::for_source(&a, dpr, butteraugli)?;
             let s = r.score_foreign(&b.pixels, b.meta.icc.as_deref(), None)?;
             println!("{}", serde_json::to_string_pretty(&s)?);
         }
@@ -438,15 +416,8 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Crops { original, variants, guide, css_width, css_height, dpr, out } => {
-            let vs: Vec<(String, PathBuf)> = variants
-                .iter()
-                .map(|s| match s.split_once('=') {
-                    Some((l, p)) => Ok((l.to_string(), PathBuf::from(p))),
-                    None => bail!("--variant expects LABEL=PATH"),
-                })
-                .collect::<Result<_>>()?;
             let dpr = dpr.unwrap_or_else(|| dpr_from_name(&original));
-            crops::run(&original, &vs, &guide, css_width, css_height, dpr, &out)?;
+            crops::run(&original, &variants, &guide, css_width, css_height, dpr, &out)?;
         }
         Cmd::Action => action::run()?,
         Cmd::CdnQuality { files, m, at, at_map, target, map, reference_root } => {
@@ -468,20 +439,20 @@ fn main() -> Result<()> {
                         st.cdn_target = t;
                     }
                     let reference = reference_root.as_ref().map(|r| r.join(&key));
-                    let name = key.rsplit('/').next().unwrap_or(&key);
+                    let name = key.rsplit('/').next().unwrap_or(&key).to_string();
                     let q = match &fixed {
-                        Some(m) => Some(m.get(name).copied().unwrap_or(86) as f32),
+                        Some(m) => Some(m.get(&name).copied().unwrap_or(86) as f32),
                         None => at,
                     };
-                    Some((key.clone(), cdn::quality_for(&key, f, &st, q, reference.as_deref())))
+                    let r = cdn::quality_for(&key, f, &st, q, reference.as_deref());
+                    Some((key, name, r))
                 })
                 .collect();
             let mut out = std::collections::BTreeMap::<String, u32>::new();
-            for (key, r) in results.into_iter().flatten() {
+            for (key, name, r) in results.into_iter().flatten() {
                 match r {
                     Ok(q) => {
                         println!("{}", serde_json::to_string(&q)?);
-                        let name = key.rsplit('/').next().unwrap_or(&key).to_string();
                         let v = q.quality.unwrap_or(MAX_CDN_QUALITY);
                         // Same file name in several places: keep the higher quality.
                         let e = out.entry(name).or_insert(v);
@@ -538,32 +509,19 @@ fn main() -> Result<()> {
                 let man = manifest::Manifest::load(&m.path_with(&cfg))?;
                 for f in expand(&paths)? {
                     let key = manifest::key(&m.root, &f)?;
-                    if cfg.is_ignored(&key) {
-                        println!("{key}  ignored by config");
-                        continue;
-                    }
-                    if cfg.resolve(&key).skip {
-                        println!("{key}  skipped by config");
-                        continue;
-                    }
-                    let d = man.decide(&key, &manifest::sha256_hex(&std::fs::read(&f)?));
-                    let s = match d {
-                        manifest::Decision::Unchanged(st) => format!("final ({st:?})").to_lowercase(),
-                        manifest::Decision::CopyOf(from, _) => format!("final (copy of {from})"),
-                        manifest::Decision::Process => "will be optimized".into(),
+                    let s = match run::triage(&f, &key, true, &cfg, &man, &Overrides::default(), false)? {
+                        run::Triage::Ignored => "ignored by config".into(),
+                        run::Triage::SkippedByConfig => "skipped by config".into(),
+                        run::Triage::Final(st) => format!("final ({st:?})").to_lowercase(),
+                        run::Triage::Copy { from, .. } => format!("final (copy of {from})"),
+                        run::Triage::Process { .. } => "will be optimized".into(),
                     };
                     println!("{key}  {s}");
                 }
             }
         },
-        Cmd::Bench { dir, targets, opts, out, baselines: bl, match_baseline } => {
-            let dirs: Vec<(String, PathBuf)> = bl
-                .iter()
-                .map(|s| match s.split_once('=') {
-                    Some((n, d)) => Ok((n.to_string(), PathBuf::from(d))),
-                    None => bail!("--baseline expects NAME=DIR, got {s}"),
-                })
-                .collect::<Result<_>>()?;
+        Cmd::Bench { dir, targets, opts, out, baselines: dirs, match_baseline } => {
+            let st = opts.settings()?;
             let mut files = Vec::new();
             collect_images(&dir, &mut files)?;
             files.sort();
@@ -573,7 +531,7 @@ fn main() -> Result<()> {
                 .par_iter()
                 .flat_map_iter(|f| {
                     let rel = f.strip_prefix(&dir).unwrap_or(f);
-                    let base = baselines(f, rel, &dirs, &opts).unwrap_or_else(|e| {
+                    let base = baselines(f, rel, &dirs, &st).unwrap_or_else(|e| {
                         eprintln!("{}: baseline failed: {e:#}", f.display());
                         vec![]
                     });
@@ -583,13 +541,21 @@ fn main() -> Result<()> {
                     {
                         jobs.push((b.scores.eff.clamp(30.0, 99.0), Some(m.clone())));
                     }
+                    let data = std::fs::read(f).with_context(|| format!("reading {}", f.display()));
                     let rows: Vec<BenchRow> = jobs
                         .into_iter()
-                        .filter_map(|(t, matched)| match optimize_one(f, &Settings { target: t, ..opts.settings() }) {
-                            Ok((report, _)) => Some(BenchRow { target: t, matched, report, baselines: base.clone() }),
-                            Err(e) => {
-                                eprintln!("{}: {e:#}", f.display());
-                                None
+                        .filter_map(|(t, matched)| {
+                            let st = Settings { target: t, ..st.clone() };
+                            let r = match &data {
+                                Ok(d) => optimize_one(f, d.clone(), &st),
+                                Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                            };
+                            match r {
+                                Ok((report, _)) => Some(BenchRow { target: t, matched, report, baselines: base.clone() }),
+                                Err(e) => {
+                                    eprintln!("{}: {e:#}", f.display());
+                                    None
+                                }
                             }
                         })
                         .collect();
@@ -613,15 +579,22 @@ fn target_arg(s: &str) -> std::result::Result<f64, String> {
     config::parse_target(s).map_err(|e| e.to_string())
 }
 
-/// The config file's ranges apply to command-line overrides too: a typo
-/// would otherwise be recorded in the manifest as a final decision.
-fn ranged<T>(s: &str, lo: T, hi: T) -> std::result::Result<T, String>
+/// Clap parser for a value in one of the config file's ranges.
+fn ranged<T>(s: &str, r: std::ops::RangeInclusive<T>) -> std::result::Result<T, String>
 where
     T: std::str::FromStr + PartialOrd + std::fmt::Display,
 {
     match s.trim().parse::<T>() {
-        Ok(v) if v >= lo && v <= hi => Ok(v),
-        _ => Err(format!("must be a number between {lo} and {hi}")),
+        Ok(v) if r.contains(&v) => Ok(v),
+        _ => Err(format!("must be a number between {} and {}", r.start(), r.end())),
+    }
+}
+
+/// Clap parser for NAME=PATH.
+fn pair_arg(s: &str) -> std::result::Result<(String, PathBuf), String> {
+    match s.split_once('=') {
+        Some((n, p)) => Ok((n.to_string(), PathBuf::from(p))),
+        None => Err(format!("expected NAME=PATH, got {s}")),
     }
 }
 

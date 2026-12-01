@@ -30,6 +30,18 @@ pub struct Metadata {
     /// HDR gain map (Ultra HDR / ISO 21496-1 JPEG, AVIF `tmap`): only the SDR
     /// base image is decoded, so re-encoding would drop the HDR rendition.
     pub gain_map: bool,
+    /// HDR AVIF: its PQ (16) or HLG (18) transfer characteristics.
+    pub hdr_transfer: Option<u16>,
+}
+
+/// What imgopt can do with a source, given its format and metadata.
+#[derive(Debug, PartialEq)]
+pub enum Support {
+    Full,
+    /// Lossless recompression only (the reason is for readers of the code).
+    LosslessOnly(&'static str),
+    /// Leave the file alone, with this message.
+    Unsupported(String),
 }
 
 pub const PNG_COLOR_CHUNKS: [[u8; 4]; 4] = [*b"sRGB", *b"gAMA", *b"cHRM", *b"cICP"];
@@ -46,6 +58,48 @@ impl Metadata {
             m.icc = None;
         }
         m
+    }
+
+    /// Every check that keeps a source from being (lossily) re-encoded.
+    pub fn support(&self, fmt: Format) -> Support {
+        use Support::*;
+        if fmt == Format::Gif {
+            return Unsupported("GIF is not supported yet".into());
+        }
+        if self.cmyk {
+            return Unsupported("CMYK JPEG is not supported (re-encoding to RGB would change its colors)".into());
+        }
+        // HDR AVIF is decoded to 8-bit code values that the metric reads as
+        // sRGB, so its scores would mean nothing; leave it alone.
+        if let Some(transfer) = self.hdr_transfer {
+            return Unsupported(format!("HDR AVIF (transfer characteristics {transfer}, PQ/HLG) is not supported"));
+        }
+        if self.gain_map {
+            return Unsupported(format!(
+                "{fmt:?} with an HDR gain map is not supported (re-encoding would drop the HDR version)"
+            ));
+        }
+        // A gray (or other non-RGB) profile can't tag the RGB images the lossy
+        // encoders write: browsers ignore it there and the tones shift, while
+        // the metric only color-manages RGB profiles and sees nothing. PNG can
+        // still be recompressed losslessly (oxipng keeps the color type and
+        // profile).
+        let non_rgb_icc = self.icc.as_deref().is_some_and(crate::metric::icc_is_non_rgb);
+        if non_rgb_icc && fmt != Format::Png {
+            return Unsupported(format!("{fmt:?} with a non-RGB (e.g. grayscale) ICC profile is not supported"));
+        }
+        // Only the first frame is decoded, so lossy paths would drop
+        // animation. Animated PNG can still be recompressed losslessly.
+        if self.animated && fmt != Format::Png {
+            return Unsupported(format!("animated {fmt:?} is not supported yet"));
+        }
+        if self.animated {
+            LosslessOnly("animated")
+        } else if non_rgb_icc {
+            LosslessOnly("non-RGB ICC profile")
+        } else {
+            Full
+        }
     }
 
     pub fn orientation_exif(&self) -> Option<Vec<u8>> {
@@ -70,16 +124,22 @@ pub fn minimal_exif(orientation: u8) -> Vec<u8> {
 
 /// Iterate PNG chunks as (type, data) up to and including IEND.
 pub fn png_chunks(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    png_chunks_at(data).map(|(_, ty, body)| (ty, body))
+}
+
+/// PNG chunks as (offset of the chunk's length field, type, data).
+fn png_chunks_at(data: &[u8]) -> impl Iterator<Item = (usize, [u8; 4], &[u8])> {
     let mut i = 8;
     std::iter::from_fn(move || {
         if i + 12 > data.len() {
             return None;
         }
+        let at = i;
         let len = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
         let ty: [u8; 4] = data[i + 4..i + 8].try_into().unwrap();
         let body = data.get(i + 8..i + 8 + len)?;
         i += 12 + len;
-        Some((ty, body))
+        Some((at, ty, body))
     })
 }
 
@@ -98,29 +158,36 @@ pub fn riff_chunks(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     })
 }
 
+/// JPEG marker segments before the first scan, as (marker, payload after
+/// the length field). Stops at SOS or at anything that isn't a marker.
+pub(crate) fn jpeg_segments(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut i = 2;
+    std::iter::from_fn(move || {
+        while i + 4 <= data.len() {
+            let m = data[i + 1];
+            if data[i] != 0xFF || m == 0xDA {
+                break;
+            }
+            if m == 0xFF {
+                i += 1;
+                continue;
+            }
+            let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+            let body = data.get(i + 4..(i + 2 + len).min(data.len())).unwrap_or_default();
+            i += 2 + len;
+            return Some((m, body));
+        }
+        i = data.len();
+        None
+    })
+}
+
 /// Number of components in the first JPEG SOF segment.
 pub(crate) fn jpeg_components(data: &[u8]) -> Option<u8> {
-    let mut i = 2;
-    while i + 4 <= data.len() {
-        if data[i] != 0xFF {
-            return None;
-        }
-        let m = data[i + 1];
-        if m == 0xFF {
-            i += 1;
-            continue;
-        }
-        let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
-        // SOF0..SOF15 except DHT (C4), JPG (C8), DAC (CC)
-        if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
-            return data.get(i + 9).copied();
-        }
-        if m == 0xDA {
-            return None;
-        }
-        i += 2 + len;
-    }
-    None
+    // SOF0..SOF15 except DHT (C4), JPG (C8), DAC (CC)
+    jpeg_segments(data)
+        .find(|(m, _)| (0xC0..=0xCF).contains(m) && !matches!(m, 0xC4 | 0xC8 | 0xCC))
+        .and_then(|(_, body)| body.get(5).copied())
 }
 
 /// True if the JPEG's primary image announces an HDR gain map: an ISO 21496-1
@@ -130,29 +197,10 @@ pub(crate) fn jpeg_has_gain_map(data: &[u8]) -> bool {
     const ISO: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
     const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
     const HDRGM: &[u8] = b"http://ns.adobe.com/hdr-gain-map/1.0/";
-    let mut i = 2;
-    while i + 4 <= data.len() {
-        if data[i] != 0xFF {
-            return false;
-        }
-        let m = data[i + 1];
-        if m == 0xFF {
-            i += 1;
-            continue;
-        }
-        if m == 0xDA {
-            return false;
-        }
-        let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
-        let body = data.get(i + 4..(i + 2 + len).min(data.len())).unwrap_or_default();
-        if (m == 0xE2 && body.starts_with(ISO))
+    jpeg_segments(data).any(|(m, body)| {
+        (m == 0xE2 && body.starts_with(ISO))
             || (m == 0xE1 && body.starts_with(XMP) && body.windows(HDRGM.len()).any(|w| w == HDRGM))
-        {
-            return true;
-        }
-        i += 2 + len;
-    }
-    false
+    })
 }
 
 /// GIF frame count (image descriptors), stopping at 2.
@@ -248,22 +296,17 @@ pub fn png_chunk(ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
 
 /// Insert chunks right before the first IDAT.
 pub fn png_insert_before_idat(png: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
-    if chunks.is_empty() {
-        return png.to_vec();
-    }
-    let mut i = 8;
-    while i + 8 <= png.len() {
-        let len = u32::from_be_bytes(png[i..i + 4].try_into().unwrap()) as usize;
-        if &png[i + 4..i + 8] == b"IDAT" {
+    let idat = png_chunks_at(png).find(|(_, ty, _)| ty == b"IDAT").map(|(at, _, _)| at);
+    match idat {
+        Some(i) if !chunks.is_empty() => {
             let mut out = Vec::with_capacity(png.len() + chunks.iter().map(Vec::len).sum::<usize>());
             out.extend_from_slice(&png[..i]);
             chunks.iter().for_each(|c| out.extend_from_slice(c));
             out.extend_from_slice(&png[i..]);
-            return out;
+            out
         }
-        i += 12 + len;
+        _ => png.to_vec(),
     }
-    png.to_vec()
 }
 
 #[cfg(test)]

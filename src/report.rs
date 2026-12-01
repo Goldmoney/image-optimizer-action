@@ -1,6 +1,6 @@
 //! Markdown report for the job summary and the PR comment.
 
-use crate::run::{FileResult, Item, Totals};
+use crate::run::{FileReport, FileResult, Item, Totals};
 
 /// Hidden marker that identifies our PR comment so it is updated, not duplicated.
 pub const MARKER: &str = "<!-- image-optimizer-action -->";
@@ -39,6 +39,17 @@ pub struct Context<'a> {
 
 pub fn markdown(results: &[FileResult], ctx: &Context) -> String {
     let t = Totals::of(results);
+    // Optimized files, biggest savings first.
+    let mut opt: Vec<(&FileResult, &FileReport, &[u8])> = results
+        .iter()
+        .filter_map(|r| match &r.item {
+            Item::Optimized { report, data, .. } => Some((r, &**report, data.as_slice())),
+            _ => None,
+        })
+        .collect();
+    opt.sort_by_key(|(_, report, data)| std::cmp::Reverse(report.orig_bytes as i64 - data.len() as i64));
+    let before: u64 = opt.iter().map(|(_, report, _)| report.orig_bytes as u64).sum();
+    let after: u64 = opt.iter().map(|(_, _, data)| data.len() as u64).sum();
     let mut s = format!("{MARKER}\n### Image optimizer\n\n");
     if t.optimized > 0 {
         let what = if t.optimized == 1 { "image" } else { "images" };
@@ -49,9 +60,9 @@ pub fn markdown(results: &[FileResult], ctx: &Context) -> String {
         };
         s += &format!(
             "{lead}: {} → {} (**{}**), keeping SSIMULACRA2 ≥ {} at display size.\n",
-            size(opt_before(results)),
-            size(opt_after(results)),
-            pct(opt_before(results), opt_after(results)),
+            size(before),
+            size(after),
+            pct(before, after),
             ctx.target
         );
     } else if t.kept + t.already_final + t.skipped + t.failed == 0 {
@@ -63,16 +74,10 @@ pub fn markdown(results: &[FileResult], ctx: &Context) -> String {
         s += &format!("\n{n}\n");
     }
 
-    let mut opt: Vec<&FileResult> = results.iter().filter(|r| matches!(r.item, Item::Optimized { .. })).collect();
-    opt.sort_by_key(|r| match &r.item {
-        Item::Optimized { report, data } => std::cmp::Reverse(report.orig_bytes as i64 - data.len() as i64),
-        _ => unreachable!(),
-    });
     if !opt.is_empty() {
         s += "\n| File | Before | After | Saved | Score | Encoder |\n|---|---:|---:|---:|---:|---|\n";
-        for r in opt.iter().take(MAX_ROWS) {
-            let Item::Optimized { report, data } = &r.item else { unreachable!() };
-            let c = report.chosen.as_ref().unwrap();
+        for (r, report, data) in opt.iter().take(MAX_ROWS) {
+            let c = report.chosen.as_ref().expect("optimized implies chosen");
             let score = if report.dpr > 1.0 {
                 format!("{:.1} (full {:.1})", c.scores.eff, c.scores.full)
             } else if c.q.is_none() {
@@ -129,22 +134,4 @@ pub fn markdown(results: &[FileResult], ctx: &Context) -> String {
         s += "\n</details>\n";
     }
     s
-}
-
-fn opt_before(rs: &[FileResult]) -> u64 {
-    rs.iter()
-        .filter_map(|r| match &r.item {
-            Item::Optimized { report, .. } => Some(report.orig_bytes as u64),
-            _ => None,
-        })
-        .sum()
-}
-
-fn opt_after(rs: &[FileResult]) -> u64 {
-    rs.iter()
-        .filter_map(|r| match &r.item {
-            Item::Optimized { data, .. } => Some(data.len() as u64),
-            _ => None,
-        })
-        .sum()
 }

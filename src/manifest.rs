@@ -52,11 +52,12 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn adopted(data: &[u8]) -> Entry {
+    /// An entry with only the required fields.
+    pub fn new(sha256: String, bytes: u64, status: Status) -> Entry {
         Entry {
-            sha256: sha256_hex(data),
-            bytes: data.len() as u64,
-            status: Status::Adopted,
+            sha256,
+            bytes,
+            status,
             codec: None,
             q: None,
             target: None,
@@ -64,6 +65,10 @@ impl Entry {
             score: None,
             original_bytes: None,
         }
+    }
+
+    pub fn adopted(data: &[u8]) -> Entry {
+        Entry::new(sha256_hex(data), data.len() as u64, Status::Adopted)
     }
 }
 
@@ -215,7 +220,7 @@ mod tests {
     use super::*;
 
     fn entry(sha: &str, status: Status) -> Entry {
-        Entry { sha256: sha.into(), status, ..Entry::adopted(b"") }
+        Entry::new(sha.into(), 0, status)
     }
 
     #[test]

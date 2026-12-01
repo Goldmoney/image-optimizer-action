@@ -107,7 +107,7 @@ impl Pixels {
                     image::ColorType::L16 | image::ColorType::La16 | image::ColorType::Rgb16 | image::ColorType::Rgba16
                 );
                 let rgba16 = hi.then(|| img.to_rgba16().into_raw());
-                let rgba = img.to_rgba8();
+                let rgba = img.into_rgba8();
                 Pixels {
                     width: rgba.width() as usize,
                     height: rgba.height() as usize,
@@ -134,6 +134,19 @@ impl Source {
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         Source::from_bytes(data)
     }
+}
+
+/// Test image: horizontal and vertical gradients plus an XOR pattern, with
+/// alpha from `alpha(x, y)`.
+#[cfg(test)]
+pub(crate) fn test_image(w: usize, h: usize, alpha: impl Fn(usize, usize) -> u8) -> Pixels {
+    let mut v = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            v.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, ((x ^ y) * 4) as u8, alpha(x, y)]);
+        }
+    }
+    Pixels::new(w, h, v)
 }
 
 #[cfg(test)]

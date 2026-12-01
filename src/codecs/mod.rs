@@ -18,27 +18,43 @@ pub trait LossyCodec: Sync {
     fn range(&self) -> (f32, f32);
     /// Where the search starts; a decent prior saves iterations.
     fn start(&self) -> f32;
-    /// Granularity of the knob (search stops when the bracket is this narrow).
-    fn step(&self) -> f32 {
-        1.0
-    }
     /// Encode `img` at knob value `q`, writing `meta` (ICC, orientation,
     /// color chunks) into the output.
     fn encode(&self, img: &Pixels, q: f32, meta: &Metadata) -> Result<Vec<u8>>;
-    fn decode(&self, data: &[u8]) -> Result<Pixels> {
-        Ok(Pixels::decode(data)?.0)
-    }
+}
+
+pub enum Lossless {
+    Encoded(Vec<u8>),
+    /// Not tried: a fast estimate (this many bytes) says it can't win.
+    Skipped { estimate: usize },
+    NotApplicable,
+}
+
+/// WebP lossless at full effort takes minutes on large photos and never wins
+/// there, so for WebP it runs after the lossy search, gated on its result.
+pub fn lossless_runs_last(fmt: Format) -> bool {
+    fmt == Format::Webp
 }
 
 /// A lossless re-encode in the same format (score is by definition 100).
-pub fn lossless(fmt: Format, img: &Pixels, original: &[u8], meta: &Metadata) -> Option<Result<Vec<u8>>> {
-    match fmt {
-        Format::Png => Some(png::lossless(original, meta)),
+/// `best_lossy`: size of the best lossy result so far (see `lossless_runs_last`).
+pub fn lossless(fmt: Format, img: &Pixels, original: &[u8], meta: &Metadata, best_lossy: Option<usize>) -> Result<Lossless> {
+    Ok(match fmt {
+        Format::Png => Lossless::Encoded(png::lossless(original, meta)?),
         // Lossless WebP of a photo is huge and slow; only try it when the
-        // source was lossless (VP8L) to begin with.
-        Format::Webp if webp::is_lossless(original) => Some(webp::encode_lossless(img, meta)),
-        _ => None,
-    }
+        // source was lossless (VP8L) to begin with, and only if a fast
+        // lossless estimate says it could beat the best lossy result.
+        Format::Webp if webp::is_lossless(original) => {
+            let estimate = webp::lossless_estimate(img)?;
+            // Full effort typically lands 10-20% under the fastest-effort size.
+            if best_lossy.is_none_or(|b| (estimate as f64) * 0.8 < b as f64) {
+                Lossless::Encoded(webp::encode_lossless(img, meta)?)
+            } else {
+                Lossless::Skipped { estimate }
+            }
+        }
+        _ => Lossless::NotApplicable,
+    })
 }
 
 /// The lossy strategies to try for a given input format.
@@ -56,7 +72,7 @@ pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32, png_lossy: bool) ->
             if !png_lossy || img.count_colors(256) <= 256 || img.width * img.height < 64 * 64 {
                 vec![]
             } else {
-                vec![Box::new(png::Palette { dither: true }), Box::new(png::Palette { dither: false })]
+                vec![Box::new(png::Palette::new(true)), Box::new(png::Palette::new(false))]
             }
         }
         Format::Gif => vec![],
@@ -69,7 +85,7 @@ pub fn calibre_baseline(fmt: Format, img: &Pixels, avif_speed: i32) -> Option<(B
         Format::Jpeg => Some((Box::new(jpeg::Jpegli { subsample: true }), 85.0)),
         Format::Webp => Some((Box::new(webp::WebpLossy::default()), 85.0)),
         Format::Avif => Some((Box::new(avif::Avif { speed: avif_speed }), 75.0)),
-        Format::Png if img.count_colors(256) > 256 => Some((Box::new(png::Palette { dither: true }), 80.0)),
+        Format::Png if img.count_colors(256) > 256 => Some((Box::new(png::Palette::new(true)), 80.0)),
         _ => None,
     }
 }
@@ -80,15 +96,7 @@ mod tests {
     use crate::meta::{self, Metadata};
 
     fn test_image(alpha: bool) -> Pixels {
-        let (w, h) = (96, 64);
-        let mut v = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let a = if alpha && x < 16 { 128 } else { 255 };
-                v.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, ((x ^ y) * 4) as u8, a]);
-            }
-        }
-        Pixels::new(w, h, v)
+        crate::pixels::test_image(96, 64, |x, _| if alpha && x < 16 { 128 } else { 255 })
     }
 
     fn p3_meta(orientation: u8) -> Metadata {
@@ -119,7 +127,7 @@ mod tests {
                 Box::new(jpeg::Jpegli { subsample: true }),
                 Box::new(webp::WebpLossy::default()),
                 Box::new(avif::Avif { speed: 9 }),
-                Box::new(png::Palette { dither: true }),
+                Box::new(png::Palette::new(true)),
             ];
             for c in codecs {
                 let out = c.encode(&img, 80.0, &m).unwrap();
@@ -150,11 +158,11 @@ mod tests {
 
     #[test]
     fn jpegli_chroma_subsampling_is_applied() {
-        // SOF0/SOF2 component specs: (id, sampling byte, table) after 8 header bytes.
+        // SOF0/SOF2 component specs: (id, sampling byte, table) after 6 header bytes.
         fn sampling(jpg: &[u8]) -> Vec<u8> {
-            let i = jpg.windows(2).position(|w| w == [0xFF, 0xC2] || w == [0xFF, 0xC0]).unwrap();
-            let n = jpg[i + 9] as usize;
-            (0..n).map(|c| jpg[i + 11 + 3 * c]).collect()
+            let (_, sof) = meta::jpeg_segments(jpg).find(|(m, _)| matches!(m, 0xC0 | 0xC2)).unwrap();
+            let n = sof[5] as usize;
+            (0..n).map(|c| sof[7 + 3 * c]).collect()
         }
         let img = test_image(false);
         let full = jpeg::Jpegli { subsample: false }.encode(&img, 80.0, &Default::default()).unwrap();
@@ -201,7 +209,7 @@ mod tests {
         assert_eq!(meta::extract(&out, Format::Png).unwrap().orientation, 6);
 
         // Palette path writes the same color chunks.
-        let out = png::Palette { dither: false }.encode(&img, 90.0, &m).unwrap();
+        let out = png::Palette::new(false).encode(&img, 90.0, &m).unwrap();
         let got = meta::extract(&out, Format::Png).unwrap();
         assert_eq!(got.png_color_chunks, m.png_color_chunks);
         assert_eq!(got.orientation, 6);

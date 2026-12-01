@@ -1,5 +1,7 @@
 //! `imgopt action` against a mock GitHub API.
 
+mod common;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
@@ -7,6 +9,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+
+use common::{blob_sha, write_photo};
 
 #[derive(Default)]
 struct State {
@@ -187,31 +191,17 @@ fn mock(ws: &Path) -> (String, Arc<Mutex<State>>) {
     (base, st)
 }
 
-fn write_photo(path: &Path, seed: u32) {
-    let (w, h) = (320u32, 240u32);
-    let img = image::RgbImage::from_fn(w, h, |x, y| {
-        let n = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ seed.wrapping_mul(83492791)) % 23;
-        image::Rgb([(x * 255 / w) as u8 + n as u8, (y * 255 / h) as u8, ((x + y + seed) % 200) as u8 + n as u8])
-    });
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut buf = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 98).encode_image(&img).unwrap();
-    std::fs::write(path, buf).unwrap();
-}
-
 struct Run {
     stdout: String,
     summary: String,
     outputs: String,
 }
 
-fn run_action(ws: &Path, api: &str, event_name: &str, event: Value, extra: &[(&str, &str)]) -> Run {
-    let dir = ws.parent().unwrap();
-    let ev = dir.join("event.json");
+/// `imgopt action` in `ws` with a minimal GitHub environment and `event` as
+/// the payload.
+fn action_cmd(ws: &Path, api: &str, event_name: &str, event: Value) -> Command {
+    let ev = ws.parent().unwrap().join("event.json");
     std::fs::write(&ev, event.to_string()).unwrap();
-    let (summary, outputs) = (dir.join("summary.md"), dir.join("outputs.txt"));
-    let _ = std::fs::remove_file(&summary);
-    let _ = std::fs::remove_file(&outputs);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_imgopt"));
     cmd.arg("action")
         .current_dir(ws)
@@ -222,14 +212,22 @@ fn run_action(ws: &Path, api: &str, event_name: &str, event: Value, extra: &[(&s
         .env("GITHUB_REPOSITORY", "acme/site")
         .env("GITHUB_API_URL", api)
         .env("GITHUB_SHA", "basesha")
+        .env("INPUT_GITHUB-TOKEN", "t0ken");
+    cmd
+}
+
+fn run_action(ws: &Path, api: &str, event_name: &str, event: Value, extra: &[(&str, &str)]) -> Run {
+    let dir = ws.parent().unwrap();
+    let (summary, outputs) = (dir.join("summary.md"), dir.join("outputs.txt"));
+    let _ = std::fs::remove_file(&summary);
+    let _ = std::fs::remove_file(&outputs);
+    let out = action_cmd(ws, api, event_name, event)
         .env("GITHUB_REF", "refs/heads/main")
         .env("GITHUB_STEP_SUMMARY", &summary)
         .env("GITHUB_OUTPUT", &outputs)
-        .env("INPUT_GITHUB-TOKEN", "t0ken");
-    for (k, v) in extra {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().unwrap();
+        .envs(extra.iter().copied())
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "action failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     Run {
@@ -254,15 +252,6 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
     write_photo(&ws.join("img/other.jpg"), 2); // not part of the PR
     std::fs::write(ws.join("README.md"), "hi").unwrap();
     (dir, ws)
-}
-
-/// Git's blob id, as the PR files API reports it.
-fn blob_sha(data: &[u8]) -> String {
-    use sha1::{Digest, Sha1};
-    let mut h = Sha1::new();
-    h.update(format!("blob {}\0", data.len()).as_bytes());
-    h.update(data);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn pr_files(ws: &Path) -> Vec<Value> {
@@ -530,24 +519,8 @@ fn branch_reset_to_an_older_commit_is_not_fast_forwarded() {
 }
 
 fn run_action_err(ws: &Path, api: &str, extra: &[(&str, &str)]) -> String {
-    let dir = ws.parent().unwrap();
-    let ev = dir.join("event.json");
-    std::fs::write(&ev, json!({ "repository": { "default_branch": "main" } }).to_string()).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_imgopt"));
-    cmd.arg("action")
-        .current_dir(ws)
-        .env_clear()
-        .env("GITHUB_WORKSPACE", ws)
-        .env("GITHUB_EVENT_NAME", "workflow_dispatch")
-        .env("GITHUB_EVENT_PATH", &ev)
-        .env("GITHUB_REPOSITORY", "acme/site")
-        .env("GITHUB_API_URL", api)
-        .env("GITHUB_SHA", "basesha")
-        .env("INPUT_GITHUB-TOKEN", "t0ken");
-    for (k, v) in extra {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().unwrap();
+    let event = json!({ "repository": { "default_branch": "main" } });
+    let out = action_cmd(ws, api, "workflow_dispatch", event).envs(extra.iter().copied()).output().unwrap();
     assert!(!out.status.success(), "should fail:\n{}", String::from_utf8_lossy(&out.stdout));
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

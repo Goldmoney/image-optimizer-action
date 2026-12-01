@@ -71,11 +71,16 @@ impl GitHub {
         }
     }
 
-    /// One request; returns (status, JSON body or Null, next-page URL).
+    /// `/repos/{owner}/{name}/{rest}`
+    pub fn repo_path(&self, rest: &str) -> String {
+        format!("/repos/{}/{rest}", self.repo)
+    }
+
+    /// One request; returns (JSON body or Null, next-page URL).
     /// Network errors, 5xx and rate limits are retried, so one hiccup (or
     /// GitHub's secondary limit on content creation, which hundreds of blob
     /// uploads reach) doesn't throw a long run away.
-    fn send(&self, method: &'static str, path: &str, body: Option<&Value>) -> Result<(u16, Value, Option<String>)> {
+    fn send(&self, method: &'static str, path: &str, body: Option<&Value>) -> Result<(Value, Option<String>)> {
         // A lost response may hide a request that was carried out: repeat only
         // what is safe to repeat (reads, ref/PR/comment updates, and blobs,
         // trees and commits, which are content-addressed). Creating a comment,
@@ -110,7 +115,7 @@ impl GitHub {
         method: &'static str,
         path: &str,
         body: Option<&Value>,
-    ) -> std::result::Result<(u16, Value, Option<String>), (anyhow::Error, Option<Retry>)> {
+    ) -> std::result::Result<(Value, Option<String>), (anyhow::Error, Option<Retry>)> {
         let url = self.url(path);
         let auth = format!("Bearer {}", self.token);
         macro_rules! hdrs {
@@ -125,7 +130,6 @@ impl GitHub {
             ("GET", _) => hdrs!(self.agent.get(&url)).call(),
             ("POST", Some(b)) => hdrs!(self.agent.post(&url)).send_json(b),
             ("PATCH", Some(b)) => hdrs!(self.agent.patch(&url)).send_json(b),
-            ("PUT", Some(b)) => hdrs!(self.agent.put(&url)).send_json(b),
             _ => unreachable!("unsupported request {method}"),
         };
         let resp = match resp {
@@ -173,28 +177,28 @@ impl GitHub {
             };
             return Err((HttpError { status, method, path: path.to_string(), message }.into(), retry));
         }
-        Ok((status, json, next))
+        Ok((json, next))
     }
 
     pub fn get(&self, path: &str) -> Result<Value> {
-        Ok(self.send("GET", path, None)?.1)
+        Ok(self.send("GET", path, None)?.0)
     }
 
     /// GET that maps 404 to None.
     pub fn get_opt(&self, path: &str) -> Result<Option<Value>> {
         match self.send("GET", path, None) {
-            Ok((_, v, _)) => Ok(Some(v)),
+            Ok((v, _)) => Ok(Some(v)),
             Err(e) if status_of(&e) == Some(404) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
     pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        Ok(self.send("POST", path, Some(body))?.1)
+        Ok(self.send("POST", path, Some(body))?.0)
     }
 
     pub fn patch(&self, path: &str, body: &Value) -> Result<Value> {
-        Ok(self.send("PATCH", path, Some(body))?.1)
+        Ok(self.send("PATCH", path, Some(body))?.0)
     }
 
     /// GET all pages of a list endpoint (follows `Link: rel="next"`).
@@ -203,7 +207,7 @@ impl GitHub {
         let mut next = Some(path.to_string());
         let mut pages = 0;
         while let Some(p) = next {
-            let (_, v, n) = self.send("GET", &p, None)?;
+            let (v, n) = self.send("GET", &p, None)?;
             match v {
                 Value::Array(items) => out.extend(items),
                 other => anyhow::bail!("GitHub API GET {p}: expected a list, got {other}"),

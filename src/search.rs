@@ -56,6 +56,15 @@ pub struct Outcome {
     pub millis: u128,
 }
 
+impl Outcome {
+    /// The first error, when the encoder failed at every setting it tried
+    /// (which says nothing about the file itself).
+    pub fn all_failed(&self) -> Option<&str> {
+        let first = self.probes.first()?.error.as_deref()?;
+        self.probes.iter().all(|p| p.error.is_some()).then_some(first)
+    }
+}
+
 pub fn evaluate(
     codec: &dyn LossyCodec,
     img: &Pixels,
@@ -66,7 +75,7 @@ pub fn evaluate(
 ) -> Result<(Vec<u8>, Scores, u128, u128)> {
     let t = Instant::now();
     let data = codec.encode(img, q, meta)?;
-    let decoded = codec.decode(&data)?;
+    let decoded = Pixels::decode(&data)?.0;
     let encode_ms = t.elapsed().as_millis();
     let t = Instant::now();
     let scores = reference.score(&decoded, full_gate)?;
@@ -84,6 +93,10 @@ struct State {
     /// Knob values whose verdict is final for the current phase.
     seen: Vec<f32>,
 }
+
+/// Granularity of every quality knob (the search stops when the bracket is
+/// this narrow).
+const STEP: f32 = 1.0;
 
 /// Stop refining once the remaining possible gain is below this fraction.
 const MIN_GAIN: f64 = 0.02;
@@ -114,10 +127,10 @@ pub fn search(
     {
         // Display-scale scores are known from phase 1: compute only full-res.
         let mut s = st.probes[*i].scores;
-        s.full = reference.full_score(&codec.decode(data)?)?;
+        s.full = reference.full_score(&Pixels::decode(data)?.0)?;
         st.probes[*i].scores = s;
         if c.margin(&s, dpr) < 0.0 {
-            let start = st.probes[*i].q + codec.step();
+            let start = st.probes[*i].q + STEP;
             st.probes[*i].pass = false;
             st.best = None;
             st.hi = None;
@@ -142,7 +155,7 @@ fn run(
     st: &mut State,
 ) {
     let (qmin, qmax) = codec.range();
-    let step = codec.step();
+    let step = STEP;
     let dpr = reference.dpr();
     let snap = |q: f32| ((q / step).round() * step).clamp(qmin, qmax);
     let mut q = snap(start);

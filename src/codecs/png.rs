@@ -3,6 +3,7 @@ use crate::meta::{self, Metadata, PNG_COLOR_CHUNKS};
 use crate::pixels::Pixels;
 use anyhow::{Result, anyhow};
 use oxipng::{BitDepth, ColorType, Options, RawImage, StripChunks};
+use std::sync::OnceLock;
 
 fn oxi_opts(meta: &Metadata) -> Options {
     let mut o = Options::from_preset(4);
@@ -26,17 +27,32 @@ fn oxi_opts(meta: &Metadata) -> Options {
     o
 }
 
+/// Add the orientation (as a minimal eXIf chunk) to an optimized PNG.
+fn finish_png(png: Vec<u8>, meta: &Metadata) -> Vec<u8> {
+    match meta.orientation_exif() {
+        Some(e) => meta::png_insert_before_idat(&png, &[meta::png_chunk(b"eXIf", &e)]),
+        None => png,
+    }
+}
+
 /// Pixel-exact recompression of the original file (APNG frames included).
 pub fn lossless(original: &[u8], meta: &Metadata) -> Result<Vec<u8>> {
     let png = oxipng::optimize_from_memory(original, &oxi_opts(meta)).map_err(|e| anyhow!("oxipng: {e}"))?;
-    let extra: Vec<Vec<u8>> = meta.orientation_exif().iter().map(|e| meta::png_chunk(b"eXIf", e)).collect();
-    Ok(meta::png_insert_before_idat(&png, &extra))
+    Ok(finish_png(png, meta))
 }
 
 /// Palette quantization with libimagequant, then oxipng. The knob is
-/// libimagequant's target quality (0-100).
+/// libimagequant's target quality (0-100). An instance is meant for one
+/// image: the oxipng options are derived from the first call's metadata.
 pub struct Palette {
-    pub dither: bool,
+    dither: bool,
+    opts: OnceLock<Options>,
+}
+
+impl Palette {
+    pub fn new(dither: bool) -> Palette {
+        Palette { dither, opts: OnceLock::new() }
+    }
 }
 
 impl LossyCodec for Palette {
@@ -77,8 +93,8 @@ impl LossyCodec for Palette {
         for (ty, body) in &meta.png_color_chunks {
             raw.add_png_chunk(*ty, body.clone());
         }
-        let png = raw.create_optimized_png(&oxi_opts(meta)).map_err(|e| anyhow!("oxipng: {e}"))?;
-        let extra: Vec<Vec<u8>> = meta.orientation_exif().iter().map(|e| meta::png_chunk(b"eXIf", e)).collect();
-        Ok(meta::png_insert_before_idat(&png, &extra))
+        let opts = self.opts.get_or_init(|| oxi_opts(meta));
+        let png = raw.create_optimized_png(opts).map_err(|e| anyhow!("oxipng: {e}"))?;
+        Ok(finish_png(png, meta))
     }
 }
