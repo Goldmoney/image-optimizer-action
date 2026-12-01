@@ -96,19 +96,14 @@ pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Ve
 
     let mut candidates = Vec::new();
     // (codec, q, bytes, scores)
-    let mut pool: Vec<(&'static str, Option<f32>, Vec<u8>, Scores)> = Vec::new();
+    let mut pool: Pool = Vec::new();
 
-    if let Some(r) = codecs::lossless(fmt, px, orig, meta) {
-        let data = r?;
-        let s = Scores { eff: 100.0, full: 100.0, butteraugli: Some(0.0) };
-        candidates.push(CandidateReport {
-            codec: "lossless",
-            probes: vec![],
-            best_q: None,
-            best_bytes: Some(data.len()),
-            millis: 0,
-        });
-        pool.push(("lossless", None, data, s));
+    // WebP lossless at full effort takes minutes on large photos and never
+    // wins there, so for WebP it runs after the lossy search, and only if a
+    // fast lossless estimate says it could beat the best lossy result.
+    let lossless_after = fmt == Format::Webp;
+    if !lossless_after {
+        try_lossless(fmt, px, orig, meta, &mut candidates, &mut pool)?;
     }
     let lossy = if meta.animated || st.lossless_only {
         vec![]
@@ -125,6 +120,22 @@ pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Ve
             pool.push((o.codec, Some(o.probes[i].q), d, o.probes[i].scores));
         }
         candidates.push(CandidateReport { codec: o.codec, probes: o.probes, best_q, best_bytes, millis: o.millis });
+    }
+    if lossless_after && codecs::webp::is_lossless(orig) {
+        let best_lossy = pool.iter().map(|(_, _, d, _)| d.len()).min();
+        let estimate = codecs::webp::lossless_estimate(px)?;
+        // Full effort typically lands 10-20% under the fastest-effort size.
+        if best_lossy.is_none_or(|b| (estimate as f64) * 0.8 < b as f64) {
+            try_lossless(fmt, px, orig, meta, &mut candidates, &mut pool)?;
+        } else {
+            candidates.push(CandidateReport {
+                codec: "lossless (skipped: fast estimate too large)",
+                probes: vec![],
+                best_q: None,
+                best_bytes: Some(estimate),
+                millis: 0,
+            });
+        }
     }
 
     pool.sort_by_key(|(_, _, d, _)| d.len());
@@ -153,6 +164,31 @@ pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Ve
         },
         out,
     ))
+}
+
+type Pool = Vec<(&'static str, Option<f32>, Vec<u8>, Scores)>;
+
+fn try_lossless(
+    fmt: Format,
+    px: &crate::pixels::Pixels,
+    orig: &[u8],
+    meta: &crate::meta::Metadata,
+    candidates: &mut Vec<CandidateReport>,
+    pool: &mut Pool,
+) -> Result<()> {
+    if let Some(r) = codecs::lossless(fmt, px, orig, meta) {
+        let t = std::time::Instant::now();
+        let data = r?;
+        candidates.push(CandidateReport {
+            codec: "lossless",
+            probes: vec![],
+            best_q: None,
+            best_bytes: Some(data.len()),
+            millis: t.elapsed().as_millis(),
+        });
+        pool.push(("lossless", None, data, Scores { eff: 100.0, full: 100.0, butteraugli: Some(0.0) }));
+    }
+    Ok(())
 }
 
 pub fn is_image_path(p: &Path) -> bool {

@@ -61,6 +61,18 @@ impl LossyCodec for WebpLossy {
     }
 }
 
+/// Size of a fastest-effort lossless encode: a cheap upper bound used to
+/// decide whether the (slow, method 6) real lossless encode is worth trying.
+pub fn lossless_estimate(img: &Pixels) -> Result<usize> {
+    Ok(encode(img, |c| {
+        c.lossless = 1;
+        c.quality = 0.0;
+        c.method = 0;
+        c.exact = 0;
+    })?
+    .len())
+}
+
 pub fn encode_lossless(img: &Pixels, meta: &Metadata) -> Result<Vec<u8>> {
     mux(
         encode(img, |c| {
