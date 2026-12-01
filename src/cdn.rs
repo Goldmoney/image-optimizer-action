@@ -30,10 +30,18 @@ pub struct CdnQuality {
     pub passthrough: bool,
 }
 
-pub fn quality_for(key: &str, path: &Path, st: &Settings, at: Option<f32>) -> Result<CdnQuality> {
+/// `reference`: score against this file instead of the committed one (e.g.
+/// the original upload, to compare delivery strategies).
+pub fn quality_for(key: &str, path: &Path, st: &Settings, at: Option<f32>, reference: Option<&Path>) -> Result<CdnQuality> {
     let src = Source::load(path)?;
     let dpr = st.cdn_dpr.unwrap_or_else(|| dpr_from_name(path));
-    let reference = Reference::new(&src.pixels, dpr, false, src.meta.icc.as_deref())?;
+    let reference = match reference {
+        Some(r) => {
+            let rs = Source::load(r)?;
+            Reference::new(&rs.pixels, dpr, false, rs.meta.icc.as_deref())?
+        }
+        None => Reference::new(&src.pixels, dpr, false, src.meta.icc.as_deref())?,
+    };
     let meta = Default::default();
     let (quality, bytes, score) = match at {
         Some(q) => {

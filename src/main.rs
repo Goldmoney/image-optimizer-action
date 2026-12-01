@@ -198,13 +198,20 @@ enum Cmd {
         #[command(flatten)]
         m: ManifestArgs,
         /// Score at this fixed quality instead of searching (validation).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "at_map")]
         at: Option<f32>,
+        /// Score each file at the quality a previously written --map gives it.
+        #[arg(long)]
+        at_map: Option<PathBuf>,
         /// Override cdn.target from the config.
         #[arg(long)]
         target: Option<f64>,
         #[arg(long)]
         map: Option<PathBuf>,
+        /// Score against the file at the same relative path under this
+        /// directory (e.g. originals) instead of the committed file itself.
+        #[arg(long)]
+        reference_root: Option<PathBuf>,
     },
     /// GitHub Action entry point (reads INPUT_* and GITHUB_* variables).
     Action,
@@ -414,8 +421,12 @@ fn main() -> Result<()> {
             crops::run(&original, &vs, &guide, css_width, css_height, dpr, &out)?;
         }
         Cmd::Action => action::run()?,
-        Cmd::CdnQuality { files, m, at, target, map } => {
+        Cmd::CdnQuality { files, m, at, at_map, target, map, reference_root } => {
             let cfg = m.config()?;
+            let fixed: Option<std::collections::BTreeMap<String, u32>> = match &at_map {
+                Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p)?)?),
+                None => None,
+            };
             let files = expand(&files)?;
             let results: Vec<_> = files
                 .par_iter()
@@ -428,7 +439,13 @@ fn main() -> Result<()> {
                     if let Some(t) = target {
                         st.cdn_target = t;
                     }
-                    Some((key.clone(), cdn::quality_for(&key, f, &st, at)))
+                    let reference = reference_root.as_ref().map(|r| r.join(&key));
+                    let name = key.rsplit('/').next().unwrap_or(&key);
+                    let q = match &fixed {
+                        Some(m) => Some(m.get(name).copied().unwrap_or(86) as f32),
+                        None => at,
+                    };
+                    Some((key.clone(), cdn::quality_for(&key, f, &st, q, reference.as_deref())))
                 })
                 .collect();
             let mut out = std::collections::BTreeMap::<String, u32>::new();
