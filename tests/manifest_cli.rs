@@ -109,3 +109,55 @@ fn dry_run_does_not_touch_files_or_manifest() {
     assert_eq!(read(&a), before);
     assert!(!root.join(".image-optimizer.lock.json").exists());
 }
+
+#[test]
+fn config_rules_ignore_and_cli_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(".github")).unwrap();
+    std::fs::write(
+        root.join(".github/image-optimizer.yml"),
+        r#"
+target: 80
+ignore: ["vendor/**"]
+rules:
+  - paths: ["img/hero/**"]
+    target: 75
+  - paths: ["img/cdn/**"]
+    losslessOnly: true
+  - paths: ["img/legal/**"]
+    skip: true
+"#,
+    )
+    .unwrap();
+    for (p, seed) in [("img/a.jpg", 1), ("img/hero/h.jpg", 2), ("img/cdn/c.jpg", 3), ("img/legal/l.jpg", 4), ("vendor/v.jpg", 5)] {
+        write_photo(&root.join(p), seed);
+    }
+    let untouched: Vec<_> = ["img/cdn/c.jpg", "img/legal/l.jpg", "vendor/v.jpg"].iter().map(|p| read(&root.join(p))).collect();
+
+    let (out, err) = imgopt(root, &["optimize", "--in-place", "img", "vendor"]);
+    assert!(err.contains("2 optimized, 1 kept") && err.contains("1 ignored"), "{err}\n{out}");
+    assert!(out.contains("img/legal/l.jpg  skipped by config"), "{out}");
+    for (p, before) in ["img/cdn/c.jpg", "img/legal/l.jpg", "vendor/v.jpg"].iter().zip(&untouched) {
+        assert_eq!(&read(&root.join(p)), before, "{p} should be untouched");
+    }
+    let m = std::fs::read_to_string(root.join(".image-optimizer.lock.json")).unwrap();
+    let line = |k: &str| m.lines().find(|l| l.contains(&format!("\"{k}\""))).unwrap_or_else(|| panic!("{k} missing:\n{m}")).to_string();
+    assert!(line("img/a.jpg").contains("\"target\":80.0"), "{m}");
+    assert!(line("img/hero/h.jpg").contains("\"target\":75.0"), "{m}");
+    assert!(line("img/cdn/c.jpg").contains("\"status\":\"kept\""), "{m}");
+    assert!(!m.contains("vendor/") && !m.contains("img/legal/"), "{m}");
+
+    // Command-line flags beat the config.
+    write_photo(&root.join("img/hero/h2.jpg"), 6);
+    imgopt(root, &["optimize", "--in-place", "--target", "85", "img/hero/h2.jpg"]);
+    let m = std::fs::read_to_string(root.join(".image-optimizer.lock.json")).unwrap();
+    assert!(m.lines().any(|l| l.contains("\"img/hero/h2.jpg\"") && l.contains("\"target\":85.0")), "{m}");
+
+    // A broken config stops the run with a pointed message.
+    std::fs::write(root.join(".github/image-optimizer.yml"), "rules:\n  - paths: ['a/**']\n    taget: 70\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_imgopt")).current_dir(root).args(["optimize", "img"]).output().unwrap();
+    assert!(!out.status.success());
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(e.contains("image-optimizer.yml") && e.contains("taget"), "{e}");
+}

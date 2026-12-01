@@ -6,8 +6,8 @@ the image is actually displayed (`@2x`/`@3x` assets are scored after a
 linear-light downscale by their DPR, with a full-resolution floor as a safety
 net).
 
-Status: **Phase 1 spike** — core search + codecs + benchmark harness. The
-GitHub Action wrapper, manifest, GIF and config file come next.
+Status: core CLI with metadata handling, manifest and config. The GitHub
+Action wrapper and GIF support come next.
 
 ## Pipeline per file
 
@@ -44,6 +44,30 @@ Skipped with a reason: CMYK JPEG (re-encoding to RGB changes colors),
 animated WebP/AVIF/GIF. Animated PNG gets lossless recompression only.
 
 `imgopt meta FILE...` prints what is read from each file.
+
+## Configuration (`.github/image-optimizer.yml`)
+
+All keys are optional; see [`image-optimizer.example.yml`](image-optimizer.example.yml)
+for every option with comments. Precedence: built-in defaults < top-level
+settings < matching `rules` (in order, later wins) < command-line flags.
+
+| key | default | meaning |
+|---|---|---|
+| `target` | 80 | SSIMULACRA2 to keep, at display size |
+| `fullResFloor` | 60 | minimum full-resolution score for @2x/@3x assets |
+| `dpr` | `auto` | number, or `auto` (@2x / _2x / @3x in the file name, else 1) |
+| `minSavings` | 5% and 1024 bytes | keep the original unless both are met |
+| `png.lossy` | true | allow palette quantization (never for images already ≤ 256 colors) |
+| `avif.speed` | 6 | libaom speed |
+| `butteraugliMax` | – | also require Butteraugli max-norm ≤ this |
+| `losslessOnly` | false | only lossless recompression (CDN sources) |
+| `skip` | false | leave matching files alone |
+| `ignore` | – | globs never touched nor recorded |
+| `manifest` | `.image-optimizer.lock.json` | manifest path |
+| `rules` | – | list of `{ paths: [globs], <any key above except ignore/manifest> }` |
+
+Typos and out-of-range values stop the run with the file, rule and line:
+`rules[0]: unknown field `taget` at line 3 column 5`.
 
 ## Manifest (`.image-optimizer.lock.json`)
 

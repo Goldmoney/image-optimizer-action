@@ -1,4 +1,5 @@
 mod codecs;
+mod config;
 mod crops;
 mod manifest;
 mod meta;
@@ -11,6 +12,7 @@ use clap::{Parser, Subcommand};
 use metric::{Reference, Scores};
 use pixels::{Format, Pixels, Source};
 use rayon::prelude::*;
+use config::{Config, Settings};
 use search::{Constraints, Probe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,42 +25,108 @@ struct Cli {
 }
 
 #[derive(clap::Args, Clone)]
+/// Command-line overrides; anything unset comes from the config file
+/// (then built-in defaults: target 80, floor 60, min savings 5% / 1 KB).
 struct Opts {
     /// SSIMULACRA2 target at effective display scale.
-    #[arg(long, default_value_t = 80.0)]
-    target: f64,
+    #[arg(long)]
+    target: Option<f64>,
     /// Minimum full-resolution SSIMULACRA2 (only used when DPR > 1).
-    #[arg(long, default_value_t = 60.0)]
-    full_res_floor: f64,
-    /// Device pixel ratio; default: from @2x/@3x filename suffix, else 1.
+    #[arg(long)]
+    full_res_floor: Option<f64>,
+    /// Device pixel ratio; default: from @2x/_2x filename suffix, else 1.
     #[arg(long)]
     dpr: Option<f32>,
     /// Also require Butteraugli max-norm ≤ this (at effective scale).
     #[arg(long)]
     butteraugli_max: Option<f64>,
     /// Keep the original unless we save at least this many percent.
-    #[arg(long, default_value_t = 5.0)]
-    min_savings_pct: f64,
-    #[arg(long, default_value_t = 8)]
-    max_iters: usize,
-    /// libaom speed (0 slowest/best .. 9 fastest).
-    #[arg(long, default_value_t = 6)]
-    avif_speed: i32,
+    #[arg(long, allow_negative_numbers = true)]
+    min_savings_pct: Option<f64>,
+    /// ... and at least this many bytes.
+    #[arg(long)]
+    min_savings_bytes: Option<u64>,
+    #[arg(long)]
+    max_iters: Option<usize>,
+    /// libaom speed (0 slowest/best .. 10 fastest).
+    #[arg(long)]
+    avif_speed: Option<i32>,
+    /// Only lossless recompression (e.g. for files a CDN re-encodes anyway).
+    #[arg(long)]
+    lossless_only: bool,
+}
+
+impl Opts {
+    fn apply(&self, s: &mut Settings) {
+        if let Some(v) = self.target {
+            s.target = v;
+        }
+        if let Some(v) = self.full_res_floor {
+            s.full_res_floor = v;
+        }
+        if self.dpr.is_some() {
+            s.dpr = self.dpr;
+        }
+        if self.butteraugli_max.is_some() {
+            s.butteraugli_max = self.butteraugli_max;
+        }
+        if let Some(v) = self.min_savings_pct {
+            s.min_savings_pct = v;
+        }
+        if let Some(v) = self.min_savings_bytes {
+            s.min_savings_bytes = v;
+        }
+        if let Some(v) = self.max_iters {
+            s.max_iters = v;
+        }
+        if let Some(v) = self.avif_speed {
+            s.avif_speed = v;
+        }
+        if self.lossless_only {
+            s.lossless_only = true;
+        }
+    }
+
+    /// Settings without a config file (bench, crops).
+    fn settings(&self) -> Settings {
+        let mut s = Settings::default();
+        self.apply(&mut s);
+        s
+    }
 }
 
 #[derive(clap::Args, Clone)]
 struct ManifestArgs {
-    /// Manifest path (relative paths are resolved against --root).
-    #[arg(long, default_value = manifest::DEFAULT_PATH)]
-    manifest: PathBuf,
-    /// Repository root; manifest keys are paths relative to it.
+    /// Manifest path, relative to --root [default: from config, else .image-optimizer.lock.json].
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    /// Config file, relative to --root [default: .github/image-optimizer.yml if present].
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Repository root; manifest keys and config patterns are paths relative to it.
     #[arg(long, default_value = ".")]
     root: PathBuf,
 }
 
 impl ManifestArgs {
-    fn path(&self) -> PathBuf {
-        if self.manifest.is_absolute() { self.manifest.clone() } else { self.root.join(&self.manifest) }
+    fn under_root(&self, p: &Path) -> PathBuf {
+        if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) }
+    }
+
+    fn config(&self) -> Result<Config> {
+        match &self.config {
+            Some(p) => Config::load(&self.under_root(p), true),
+            None => Config::load(&self.root.join(config::DEFAULT_PATH), false),
+        }
+    }
+
+    fn path_with(&self, cfg: &Config) -> PathBuf {
+        let p = self
+            .manifest
+            .clone()
+            .or_else(|| cfg.manifest.as_ref().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(manifest::DEFAULT_PATH));
+        self.under_root(&p)
     }
 }
 
@@ -226,7 +294,7 @@ fn dpr_from_name(p: &Path) -> f32 {
     found
 }
 
-fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Option<Vec<u8>>)> {
+fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Vec<u8>>)> {
     let t0 = std::time::Instant::now();
     let src = Source::load(path)?;
     let (px, fmt, orig, meta) = (&src.pixels, src.format, &src.data, &src.meta);
@@ -241,13 +309,9 @@ fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Op
     if meta.animated && fmt != Format::Png {
         bail!("animated {fmt:?} is not supported yet");
     }
-    let dpr = opts.dpr.unwrap_or_else(|| dpr_from_name(path));
-    let c = Constraints {
-        target,
-        full_res_floor: opts.full_res_floor,
-        butteraugli_max: opts.butteraugli_max,
-    };
-    let reference = Reference::new(px, dpr, opts.butteraugli_max.is_some(), meta.icc.as_deref())?;
+    let dpr = st.dpr.unwrap_or_else(|| dpr_from_name(path));
+    let c = Constraints { target: st.target, full_res_floor: st.full_res_floor, butteraugli_max: st.butteraugli_max };
+    let reference = Reference::new(px, dpr, st.butteraugli_max.is_some(), meta.icc.as_deref())?;
     let out_meta = meta.for_output();
     let meta = &out_meta;
 
@@ -267,9 +331,13 @@ fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Op
         });
         pool.push(("lossless", None, data, s));
     }
-    let lossy = if meta.animated { vec![] } else { codecs::lossy_for(fmt, px, opts.avif_speed) };
+    let lossy = if meta.animated || st.lossless_only {
+        vec![]
+    } else {
+        codecs::lossy_for(fmt, px, st.avif_speed, st.png_lossy)
+    };
     for codec in lossy {
-        let o = search::search(codec.as_ref(), px, meta, &reference, &c, opts.max_iters)?;
+        let o = search::search(codec.as_ref(), px, meta, &reference, &c, st.max_iters)?;
         let (best_q, best_bytes) = match &o.best {
             Some((i, d)) => (Some(o.probes[*i].q), Some(d.len())),
             None => (None, None),
@@ -284,7 +352,8 @@ fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Op
     let mut out = None;
     let chosen = pool.into_iter().next().and_then(|(codec, q, data, scores)| {
         let savings_pct = 100.0 * (1.0 - data.len() as f64 / orig.len() as f64);
-        (savings_pct >= opts.min_savings_pct).then(|| {
+        let saved_bytes = orig.len() as i64 - data.len() as i64;
+        (savings_pct >= st.min_savings_pct && saved_bytes >= st.min_savings_bytes as i64).then(|| {
             let ch = Chosen { codec, q, bytes: data.len(), savings_pct, scores };
             out = Some(data);
             ch
@@ -346,6 +415,7 @@ fn expand(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 enum Outcome {
+    Ignored,
     Skipped(String),
     Copy { key: String, from: String },
     Done { key: String, report: Box<FileReport>, data: Option<Vec<u8>> },
@@ -361,13 +431,22 @@ fn run_optimize(
     json: bool,
 ) -> Result<()> {
     let files = expand(&files)?;
-    let mpath = m.path();
+    let cfg = m.config()?;
+    let mpath = m.path_with(&cfg);
     let mut manifest = manifest::Manifest::load(&mpath)?;
     let outcomes: Vec<(PathBuf, Result<Outcome>)> = files
         .par_iter()
         .map(|f| {
             let r = (|| {
                 let key = manifest::key(&m.root, f)?;
+                if cfg.is_ignored(&key) {
+                    return Ok(Outcome::Ignored);
+                }
+                let mut st = cfg.resolve(&key);
+                opts.apply(&mut st);
+                if st.skip {
+                    return Ok(Outcome::Skipped("skipped by config".into()));
+                }
                 let data = std::fs::read(f).with_context(|| format!("reading {}", f.display()))?;
                 if !force {
                     match manifest.decide(&key, &manifest::sha256_hex(&data)) {
@@ -378,14 +457,14 @@ fn run_optimize(
                         manifest::Decision::Process => {}
                     }
                 }
-                let (report, data) = optimize_one(f, opts, opts.target)?;
+                let (report, data) = optimize_one(f, &st)?;
                 Ok(Outcome::Done { key, report: Box::new(report), data })
             })();
             (f.clone(), r)
         })
         .collect();
 
-    let (mut written, mut kept, mut skipped, mut failed) = (0, 0, 0, 0);
+    let (mut written, mut kept, mut skipped, mut failed, mut ignored) = (0, 0, 0, 0, 0);
     let (mut before, mut after) = (0u64, 0u64);
     for (f, r) in outcomes {
         match r {
@@ -393,6 +472,7 @@ fn run_optimize(
                 failed += 1;
                 eprintln!("{}: not processed: {e:#}", f.display());
             }
+            Ok(Outcome::Ignored) => ignored += 1,
             Ok(Outcome::Skipped(why)) => {
                 skipped += 1;
                 if !json {
@@ -455,7 +535,8 @@ fn run_optimize(
         manifest.save(&mpath)?;
     }
     eprintln!(
-        "{written} optimized, {kept} kept, {skipped} already final, {failed} not processed; {:.1} KB → {:.1} KB{}",
+        "{written} optimized, {kept} kept, {skipped} already final, {failed} not processed{}; {:.1} KB → {:.1} KB{}",
+        if ignored > 0 { format!(", {ignored} ignored") } else { String::new() },
         before as f64 / 1024.0,
         after as f64 / 1024.0,
         if in_place { format!("; manifest: {}", mpath.display()) } else { " (dry run)".into() }
@@ -484,11 +565,12 @@ struct Baseline {
 fn baselines(path: &Path, rel: &Path, dirs: &[(String, PathBuf)], opts: &Opts) -> Result<Vec<Baseline>> {
     let src = Source::load(path)?;
     let (px, fmt) = (&src.pixels, src.format);
-    let dpr = opts.dpr.unwrap_or_else(|| dpr_from_name(path));
-    let r = Reference::new(px, dpr, opts.butteraugli_max.is_some(), src.meta.icc.as_deref())?;
+    let st = opts.settings();
+    let dpr = st.dpr.unwrap_or_else(|| dpr_from_name(path));
+    let r = Reference::new(px, dpr, st.butteraugli_max.is_some(), src.meta.icc.as_deref())?;
     let mut out = Vec::new();
     if dirs.is_empty() {
-        if let Some((codec, q)) = codecs::calibre_baseline(fmt, px, opts.avif_speed) {
+        if let Some((codec, q)) = codecs::calibre_baseline(fmt, px, st.avif_speed) {
             let (data, scores, _, _) = search::evaluate(codec.as_ref(), px, &src.meta, &r, q, None)?;
             out.push(Baseline { name: format!("emulated-calibre({} q{q})", codec.name()), bytes: data.len(), scores });
         }
@@ -543,14 +625,22 @@ fn main() -> Result<()> {
             crops::run(&original, &vs, &guide, css_width, css_height, dpr, &out)?;
         }
         Cmd::Optimize { files, opts, out_dir, in_place, m, force, json } => {
+            if files.is_empty() {
+                bail!("no files or directories given");
+            }
             run_optimize(files, &opts, out_dir, in_place, &m, force, json)?;
         }
         Cmd::Manifest { cmd } => match cmd {
             ManifestCmd::Init { paths, m } => {
-                let mut man = manifest::Manifest::load(&m.path())?;
+                let cfg = m.config()?;
+                let mpath = m.path_with(&cfg);
+                let mut man = manifest::Manifest::load(&mpath)?;
                 let (mut added, mut present) = (0, 0);
                 for f in expand(&paths)? {
                     let key = manifest::key(&m.root, &f)?;
+                    if cfg.is_ignored(&key) {
+                        continue;
+                    }
                     if man.files.contains_key(&key) {
                         present += 1;
                         continue;
@@ -558,22 +648,32 @@ fn main() -> Result<()> {
                     man.files.insert(key, manifest::Entry::adopted(&std::fs::read(&f)?));
                     added += 1;
                 }
-                man.save(&m.path())?;
-                eprintln!("adopted {added} files ({present} already recorded); manifest: {}", m.path().display());
+                man.save(&mpath)?;
+                eprintln!("adopted {added} files ({present} already recorded); manifest: {}", mpath.display());
             }
             ManifestCmd::Prune { m } => {
-                let mut man = manifest::Manifest::load(&m.path())?;
+                let mpath = m.path_with(&m.config()?);
+                let mut man = manifest::Manifest::load(&mpath)?;
                 let gone = man.prune(&m.root);
                 for k in &gone {
                     println!("removed {k}");
                 }
-                man.save(&m.path())?;
+                man.save(&mpath)?;
                 eprintln!("{} entries removed", gone.len());
             }
             ManifestCmd::Status { paths, m } => {
-                let man = manifest::Manifest::load(&m.path())?;
+                let cfg = m.config()?;
+                let man = manifest::Manifest::load(&m.path_with(&cfg))?;
                 for f in expand(&paths)? {
                     let key = manifest::key(&m.root, &f)?;
+                    if cfg.is_ignored(&key) {
+                        println!("{key}  ignored by config");
+                        continue;
+                    }
+                    if cfg.resolve(&key).skip {
+                        println!("{key}  skipped by config");
+                        continue;
+                    }
                     let d = man.decide(&key, &manifest::sha256_hex(&std::fs::read(&f)?));
                     let s = match d {
                         manifest::Decision::Unchanged(st) => format!("final ({st:?})").to_lowercase(),
@@ -613,7 +713,7 @@ fn main() -> Result<()> {
                     }
                     let rows: Vec<BenchRow> = jobs
                         .into_iter()
-                        .filter_map(|(t, matched)| match optimize_one(f, &opts, t) {
+                        .filter_map(|(t, matched)| match optimize_one(f, &Settings { target: t, ..opts.settings() }) {
                             Ok((report, _)) => Some(BenchRow { target: t, matched, report, baselines: base.clone() }),
                             Err(e) => {
                                 eprintln!("{}: {e:#}", f.display());

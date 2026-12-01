@@ -1,0 +1,61 @@
+# Copy to .github/image-optimizer.yml. Every key is optional.
+# Paths are relative to the repository root; `*` stays within one directory,
+# `**` crosses directories. Unknown keys and out-of-range values are errors.
+
+# SSIMULACRA2 score each image must keep, measured at the size it is shown.
+# 80 is visually safe; 75 is usually fine for large photos (see rules below).
+target: 80
+
+# For @2x/@3x assets the score above is measured after downscaling by the DPR.
+# This is the minimum score at full resolution (zoom, 1x screens, reuse).
+fullResFloor: 60
+
+# DPR: `auto` reads @2x / _2x / @3x / @1.5x from the file name, otherwise 1.
+dpr: auto
+
+# Leave a file unchanged unless the result is at least this much smaller.
+minSavings:
+  percent: 5
+  bytes: 1024
+
+# PNG: allow palette quantization when it meets the target. Images that
+# already have <= 256 colors are never re-quantized.
+png:
+  lossy: true
+
+# libaom speed for AVIF (0 = slowest/smallest ... 10 = fastest).
+avif:
+  speed: 6
+
+# Never touched, never recorded in the manifest.
+ignore:
+  - "**/node_modules/**"
+  - "**/fixtures/**"
+  - "storybook-static/**"
+  - "dist/**"
+
+# Where already-final files are recorded (commit this file).
+manifest: .image-optimizer.lock.json
+
+# Every rule whose `paths` match applies, in order; later rules win.
+rules:
+  # Large hero/background photos: 75 is rarely distinguishable from 80.
+  - paths: ["src/**/Hero/**", "src/**/*-bg*"]
+    target: 75
+
+  # Files a CDN resizes and re-encodes (Shopify `?width=`, image_url filters):
+  # what visitors download is the CDN's encode, so our lossy pass would only
+  # stack a second generation of artifacts. Recompress losslessly instead.
+  # (Alternative: `target: 90` with `dpr: 1`.)
+  - paths: ["shopify-files/**"]
+    losslessOnly: true
+    dpr: 1
+
+  # Diagrams and charts must stay pixel-exact.
+  - paths: ["**/charts/**", "**/diagrams/**"]
+    png:
+      lossy: false
+
+  # Opt a folder out without ignoring it (it still shows in reports).
+  - paths: ["legal/**"]
+    skip: true

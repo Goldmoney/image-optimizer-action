@@ -42,7 +42,7 @@ pub fn lossless(fmt: Format, img: &Pixels, original: &[u8], meta: &Metadata) -> 
 }
 
 /// The lossy strategies to try for a given input format.
-pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32) -> Vec<Box<dyn LossyCodec>> {
+pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32, png_lossy: bool) -> Vec<Box<dyn LossyCodec>> {
     match fmt {
         Format::Jpeg => vec![Box::new(jpeg::Jpegli)],
         Format::Webp => vec![Box::new(webp::WebpLossy)],
@@ -50,7 +50,7 @@ pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32) -> Vec<Box<dyn Loss
         Format::Png => {
             // Images that already fit a palette gain nothing from quantization
             // except risk; tiny images aren't worth it either.
-            if img.count_colors(256) <= 256 || img.width * img.height < 64 * 64 {
+            if !png_lossy || img.count_colors(256) <= 256 || img.width * img.height < 64 * 64 {
                 vec![]
             } else {
                 vec![Box::new(png::Palette { dither: true }), Box::new(png::Palette { dither: false })]
