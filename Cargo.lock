@@ -787,10 +787,11 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
- "ssimulacra2",
  "tempfile",
+ "thiserror",
  "tiny_http",
  "ureq",
+ "yuvxyb",
 ]
 
 [[package]]
@@ -1387,19 +1388,6 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
-
-[[package]]
-name = "ssimulacra2"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "700cb4e17f98c3f36756815b18dbec2b2e3c4f5028e9cdee3e23dd8c285e736c"
-dependencies = [
- "num-traits",
- "rayon",
- "thiserror",
- "yuvxyb",
- "yuvxyb-math",
-]
 
 [[package]]
 name = "stable_deref_trait"

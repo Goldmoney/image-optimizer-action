@@ -10,6 +10,7 @@ mod pixels;
 mod report;
 mod run;
 mod search;
+mod ssim2;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};

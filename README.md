@@ -166,6 +166,14 @@ python3 -I scripts/extract_calibre_corpus.py ../your-site corpus --per-format 40
 python3 -I scripts/analyze.py bench-originals.jsonl corpus/manifest.json
 ```
 
+## Vendored code
+
+`src/ssim2/` is the `ssimulacra2` crate 0.5.1 (BSD-2-Clause, license kept
+alongside) with one addition: `Ssim2Reference` precomputes the original's
+side of the metric (XYB pyramid, its blur and the blur of its square), so a
+search scoring several candidates against one original does that work once.
+A test checks it is bit-identical to the upstream function.
+
 ## Licensing note
 
 `imagequant` (libimagequant) is GPL-3.0-or-later. Everything else linked is

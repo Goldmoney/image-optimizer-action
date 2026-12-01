@@ -18,7 +18,7 @@ use anyhow::{Result, anyhow};
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform16BitExecutor, TransformOptions};
 use std::sync::{Arc, OnceLock};
 use butteraugli::{ButteraugliParams, ButteraugliReference};
-use ssimulacra2::{LinearRgb, compute_frame_ssimulacra2};
+use crate::ssim2::{LinearRgb, Ssim2Reference};
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct Scores {
@@ -32,8 +32,12 @@ pub struct Scores {
 
 struct Variant {
     bg: f32,
-    full: Vec<[f32; 3]>,
-    eff: Vec<[f32; 3]>,
+    /// Precomputed SSIMULACRA2 source side at display scale.
+    eff_ref: Ssim2Reference,
+    /// Full-resolution linear pixels, kept only when DPR > 1, and the
+    /// full-resolution reference built from them on first use (floor checks).
+    full: Option<Vec<[f32; 3]>>,
+    full_ref: std::sync::OnceLock<Ssim2Reference>,
     butter: Option<ButteraugliReference>,
 }
 
@@ -191,10 +195,12 @@ pub fn resample_area(src: &[[f32; 3]], w: usize, h: usize, ow: usize, oh: usize)
     out
 }
 
-fn ssim2(a: &[[f32; 3]], b: &[[f32; 3]], w: usize, h: usize) -> Result<f64> {
-    let la = LinearRgb::new(a.to_vec(), w, h).map_err(|e| anyhow!("{e:?}"))?;
-    let lb = LinearRgb::new(b.to_vec(), w, h).map_err(|e| anyhow!("{e:?}"))?;
-    compute_frame_ssimulacra2(la, lb).map_err(|e| anyhow!("ssimulacra2: {e:?}"))
+fn linear(px: Vec<[f32; 3]>, w: usize, h: usize) -> Result<LinearRgb> {
+    LinearRgb::new(px, w, h).map_err(|e| anyhow!("{e:?}"))
+}
+
+fn reference(px: Vec<[f32; 3]>, w: usize, h: usize) -> Result<Ssim2Reference> {
+    Ssim2Reference::new(linear(px, w, h)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))
 }
 
 impl Reference {
@@ -218,7 +224,14 @@ impl Reference {
             } else {
                 None
             };
-            variants.push(Variant { bg, full, eff, butter });
+            let scaled = eff_w != w || eff_h != h;
+            variants.push(Variant {
+                bg,
+                eff_ref: reference(eff, eff_w, eff_h)?,
+                full: scaled.then_some(full),
+                full_ref: std::sync::OnceLock::new(),
+                butter,
+            });
         }
         Ok(Reference { width: w, height: h, eff_w, eff_h, dpr, variants, cm })
     }
@@ -240,13 +253,13 @@ impl Reference {
         for v in &self.variants {
             let full = linearize(cand, v.bg, self.cm.as_deref());
             let eff = resample_area(&full, self.width, self.height, self.eff_w, self.eff_h);
-            let e = ssim2(&v.eff, &eff, self.eff_w, self.eff_h)?;
+            let flat_for_butter: Option<Vec<f32>> = v.butter.as_ref().map(|_| eff.iter().flatten().copied().collect());
+            let e = v.eff_ref.compare(linear(eff, self.eff_w, self.eff_h)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
             s.eff = s.eff.min(e);
             if scaled {
                 fulls.push((v, full));
             }
-            if let Some(b) = &v.butter {
-                let flat: Vec<f32> = eff.iter().flatten().copied().collect();
+            if let (Some(b), Some(flat)) = (&v.butter, flat_for_butter) {
                 let r = b.compare_linear(&flat).map_err(|e| anyhow!("butteraugli: {e:?}"))?;
                 let m = r.max_norm();
                 s.butteraugli = Some(s.butteraugli.map_or(m, |x: f64| x.max(m)));
@@ -256,7 +269,15 @@ impl Reference {
             s.full = s.eff;
         } else if full_gate.is_none_or(|g| s.eff >= g) {
             for (v, full) in fulls {
-                s.full = s.full.min(ssim2(&v.full, &full, self.width, self.height)?);
+                let r = match v.full_ref.get() {
+                    Some(r) => r,
+                    None => {
+                        let built = reference(v.full.clone().expect("kept when scaled"), self.width, self.height)?;
+                        v.full_ref.get_or_init(|| built)
+                    }
+                };
+                let f = r.compare(linear(full, self.width, self.height)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
+                s.full = s.full.min(f);
             }
         } else {
             s.full = f64::NAN;
