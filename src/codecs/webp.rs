@@ -73,6 +73,31 @@ pub fn lossless_estimate(img: &Pixels) -> Result<usize> {
     .len())
 }
 
+/// Stand-in for the Shopify/Oxygen image CDN's WebP output: libwebp at its
+/// defaults (method 4, no sharp YUV, alpha kept), no metadata. Measured on
+/// production assets it matches the CDN within a few % in bytes and ~1 point
+/// of SSIMULACRA2; the knob is the CDN's `quality` URL parameter.
+pub struct CdnWebp;
+
+impl LossyCodec for CdnWebp {
+    fn name(&self) -> &'static str {
+        "cdn-webp"
+    }
+    fn range(&self) -> (f32, f32) {
+        (20.0, 95.0)
+    }
+    fn start(&self) -> f32 {
+        70.0
+    }
+    fn encode(&self, img: &Pixels, q: f32, _meta: &Metadata) -> Result<Vec<u8>> {
+        encode(img, |c| {
+            c.quality = q.round();
+            c.method = 4;
+            c.use_sharp_yuv = 0;
+        })
+    }
+}
+
 pub fn encode_lossless(img: &Pixels, meta: &Metadata) -> Result<Vec<u8>> {
     mux(
         encode(img, |c| {

@@ -1,4 +1,5 @@
 mod action;
+mod cdn;
 mod codecs;
 mod config;
 mod crops;
@@ -188,6 +189,23 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Per-asset `quality` for an image CDN that re-encodes on the fly
+    /// (Shopify/Oxygen), simulated locally. Prints JSON lines; with --map,
+    /// also writes a { "file-name.ext": quality } map for the app.
+    CdnQuality {
+        /// Files, or directories to scan recursively.
+        files: Vec<PathBuf>,
+        #[command(flatten)]
+        m: ManifestArgs,
+        /// Score at this fixed quality instead of searching (validation).
+        #[arg(long)]
+        at: Option<f32>,
+        /// Override cdn.target from the config.
+        #[arg(long)]
+        target: Option<f64>,
+        #[arg(long)]
+        map: Option<PathBuf>,
+    },
     /// GitHub Action entry point (reads INPUT_* and GITHUB_* variables).
     Action,
     /// Manage the manifest of already-final files.
@@ -274,8 +292,11 @@ fn run_optimize(
                 if in_place {
                     manifest::write_atomic(&r.path, data)?;
                 } else if let Some(dir) = &out_dir {
-                    std::fs::create_dir_all(dir)?;
-                    std::fs::write(dir.join(r.path.file_name().unwrap()), data)?;
+                    // Mirror the path relative to --root (files outside it: name only).
+                    let rel = if r.in_repo { PathBuf::from(&r.key) } else { PathBuf::from(r.path.file_name().unwrap()) };
+                    let dst = dir.join(rel);
+                    std::fs::create_dir_all(dst.parent().unwrap())?;
+                    std::fs::write(dst, data)?;
                 }
             }
             Item::Kept { report, .. } => {
@@ -393,6 +414,43 @@ fn main() -> Result<()> {
             crops::run(&original, &vs, &guide, css_width, css_height, dpr, &out)?;
         }
         Cmd::Action => action::run()?,
+        Cmd::CdnQuality { files, m, at, target, map } => {
+            let cfg = m.config()?;
+            let files = expand(&files)?;
+            let results: Vec<_> = files
+                .par_iter()
+                .map(|f| {
+                    let key = manifest::key(&m.root, f).unwrap_or_else(|_| f.display().to_string());
+                    if cfg.is_ignored(&key) {
+                        return None;
+                    }
+                    let mut st = cfg.resolve(&key);
+                    if let Some(t) = target {
+                        st.cdn_target = t;
+                    }
+                    Some((key.clone(), cdn::quality_for(&key, f, &st, at)))
+                })
+                .collect();
+            let mut out = std::collections::BTreeMap::<String, u32>::new();
+            for (key, r) in results.into_iter().flatten() {
+                match r {
+                    Ok(q) => {
+                        println!("{}", serde_json::to_string(&q)?);
+                        let name = key.rsplit('/').next().unwrap_or(&key).to_string();
+                        let v = q.quality.unwrap_or(MAX_CDN_QUALITY);
+                        // Same file name in several places: keep the higher quality.
+                        let e = out.entry(name).or_insert(v);
+                        *e = (*e).max(v);
+                    }
+                    Err(e) if e.downcast_ref::<pixels::TooSmall>().is_some() => {}
+                    Err(e) => eprintln!("{key}: {e:#}"),
+                }
+            }
+            if let Some(p) = map {
+                manifest::write_atomic(&p, format!("{}\n", serde_json::to_string_pretty(&out)?).as_bytes())?;
+                eprintln!("wrote {} entries to {}", out.len(), p.display());
+            }
+        }
         Cmd::Optimize { files, opts, out_dir, in_place, m, force, json } => {
             if files.is_empty() {
                 bail!("no files or directories given");
@@ -505,6 +563,9 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+/// Quality recorded for assets that can't reach the target at any setting.
+const MAX_CDN_QUALITY: u32 = 95;
 
 fn print_report(r: &FileReport) {
     let kb = |b: usize| b as f64 / 1024.0;

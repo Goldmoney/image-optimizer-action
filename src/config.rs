@@ -38,6 +38,10 @@ pub struct Settings {
     pub png_lossy: bool,
     pub lossless_only: bool,
     pub skip: bool,
+    /// Delivered-quality target for CDN `quality` maps (vs the committed file).
+    pub cdn_target: f64,
+    /// DPR the CDN output is viewed at; None = from the file name.
+    pub cdn_dpr: Option<f32>,
 }
 
 impl Default for Settings {
@@ -54,6 +58,8 @@ impl Default for Settings {
             png_lossy: true,
             lossless_only: false,
             skip: false,
+            cdn_target: 80.0,
+            cdn_dpr: None,
         }
     }
 }
@@ -86,6 +92,13 @@ pub struct PngOpts {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CdnOpts {
+    pub target: Option<f64>,
+    pub dpr: Option<Dpr>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AvifOpts {
     pub speed: Option<i32>,
 }
@@ -103,6 +116,7 @@ pub struct Overrides {
     pub avif: Option<AvifOpts>,
     pub lossless_only: Option<bool>,
     pub skip: Option<bool>,
+    pub cdn: Option<CdnOpts>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -176,6 +190,14 @@ impl Overrides {
         {
             bail!("{at}: avif.speed must be between 0 and 10, got {s}");
         }
+        if let Some(c) = &self.cdn {
+            range(c.target, 30.0, 100.0, "cdn.target")?;
+            if let Some(Dpr::Number(d)) = c.dpr
+                && !(1.0..=4.0).contains(&d)
+            {
+                bail!("{at}: cdn.dpr must be between 1 and 4 (or \"auto\"), got {d}");
+            }
+        }
         Ok(())
     }
 
@@ -213,6 +235,16 @@ impl Overrides {
         }
         if let Some(v) = self.skip {
             s.skip = v;
+        }
+        if let Some(c) = &self.cdn {
+            if let Some(t) = c.target {
+                s.cdn_target = t;
+            }
+            match c.dpr {
+                Some(Dpr::Number(d)) => s.cdn_dpr = Some(d),
+                Some(Dpr::Auto(_)) => s.cdn_dpr = None,
+                None => {}
+            }
         }
     }
 }
@@ -305,6 +337,14 @@ rules:
         assert!(cdn.lossless_only);
         assert_eq!(cdn.dpr, Some(1.0));
         assert!(c.resolve("a/b.gif").skip);
+    }
+
+    #[test]
+    fn cdn_settings_are_separate_from_source_settings() {
+        let c = Config::parse("rules:\n  - paths: ['**/*.webp']\n    target: 85\n    dpr: 1\n    cdn: { target: 78 }\n", "t").unwrap();
+        let s = c.resolve("a/h@2x.webp");
+        assert_eq!((s.target, s.dpr, s.cdn_target, s.cdn_dpr), (85.0, Some(1.0), 78.0, None));
+        assert!(format!("{:#}", Config::parse("cdn: { taget: 80 }", "t").err().unwrap()).contains("unknown field"));
     }
 
     #[test]
