@@ -44,7 +44,10 @@ pub fn lossless(fmt: Format, img: &Pixels, original: &[u8], meta: &Metadata) -> 
 /// The lossy strategies to try for a given input format.
 pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32, png_lossy: bool) -> Vec<Box<dyn LossyCodec>> {
     match fmt {
-        Format::Jpeg => vec![Box::new(jpeg::Jpegli)],
+        // 4:4:4 only: on a corpus of real original uploads jpegli at 4:2:0 lost on 30/39
+        // images at target 80 (up to 1.8x larger); trying both saved 1.0% for
+        // +64% search time.
+        Format::Jpeg => vec![Box::new(jpeg::Jpegli { subsample: false })],
         Format::Webp => vec![Box::new(webp::WebpLossy)],
         Format::Avif => vec![Box::new(avif::Avif { speed: avif_speed })],
         Format::Png => {
@@ -63,7 +66,7 @@ pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32, png_lossy: bool) ->
 /// Calibre image-actions defaults, used as the benchmark baseline.
 pub fn calibre_baseline(fmt: Format, img: &Pixels, avif_speed: i32) -> Option<(Box<dyn LossyCodec>, f32)> {
     match fmt {
-        Format::Jpeg => Some((Box::new(jpeg::Jpegli), 85.0)),
+        Format::Jpeg => Some((Box::new(jpeg::Jpegli { subsample: true }), 85.0)),
         Format::Webp => Some((Box::new(webp::WebpLossy), 85.0)),
         Format::Avif => Some((Box::new(avif::Avif { speed: avif_speed }), 75.0)),
         Format::Png if img.count_colors(256) > 256 => Some((Box::new(png::Palette { dither: true }), 80.0)),
@@ -112,7 +115,8 @@ mod tests {
         for o in [1u8, 6, 3] {
             let m = p3_meta(o);
             let codecs: Vec<Box<dyn LossyCodec>> = vec![
-                Box::new(jpeg::Jpegli),
+                Box::new(jpeg::Jpegli { subsample: false }),
+                Box::new(jpeg::Jpegli { subsample: true }),
                 Box::new(webp::WebpLossy),
                 Box::new(avif::Avif { speed: 9 }),
                 Box::new(png::Palette { dither: true }),
@@ -122,6 +126,21 @@ mod tests {
                 assert_meta_survives(&format!("{} o={o}", c.name()), &out, &m);
             }
         }
+    }
+
+    #[test]
+    fn jpegli_chroma_subsampling_is_applied() {
+        // SOF0/SOF2 component specs: (id, sampling byte, table) after 8 header bytes.
+        fn sampling(jpg: &[u8]) -> Vec<u8> {
+            let i = jpg.windows(2).position(|w| w == [0xFF, 0xC2] || w == [0xFF, 0xC0]).unwrap();
+            let n = jpg[i + 9] as usize;
+            (0..n).map(|c| jpg[i + 11 + 3 * c]).collect()
+        }
+        let img = test_image(false);
+        let full = jpeg::Jpegli { subsample: false }.encode(&img, 80.0, &Default::default()).unwrap();
+        let sub = jpeg::Jpegli { subsample: true }.encode(&img, 80.0, &Default::default()).unwrap();
+        assert_eq!(sampling(&full), [0x11, 0x11, 0x11]);
+        assert_eq!(sampling(&sub), [0x22, 0x11, 0x11]);
     }
 
     #[test]
@@ -197,7 +216,7 @@ mod tests {
         assert_eq!(meta::jpeg_components(&sof(4)), Some(4));
         assert_eq!(meta::jpeg_components(&sof(3)), Some(3));
         // A real encoder output is RGB/YCbCr.
-        let jpg = jpeg::Jpegli.encode(&test_image(false), 80.0, &Default::default()).unwrap();
+        let jpg = jpeg::Jpegli { subsample: false }.encode(&test_image(false), 80.0, &Default::default()).unwrap();
         assert!(!meta::extract(&jpg, Format::Jpeg).unwrap().cmyk);
     }
 }
