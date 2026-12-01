@@ -1,24 +1,28 @@
+mod action;
 mod codecs;
 mod config;
 mod crops;
+mod github;
 mod manifest;
 mod meta;
 mod metric;
 mod pixels;
+mod report;
+mod run;
 mod search;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use metric::{Reference, Scores};
 use pixels::{Format, Pixels, Source};
 use rayon::prelude::*;
 use config::{Config, Settings};
-use search::{Constraints, Probe};
+use run::{FileReport, Item, collect_images, dpr_from_name, expand, optimize_one};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Parser)]
-#[command(name = "imgopt", about = "Perceptually-targeted image optimizer (spike)")]
+#[command(name = "imgopt", version, about = "Perceptually-targeted image optimizer")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -183,6 +187,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// GitHub Action entry point (reads INPUT_* and GITHUB_* variables).
+    Action,
     /// Manage the manifest of already-final files.
     Manifest {
         #[command(subcommand)]
@@ -233,194 +239,6 @@ enum Cmd {
     },
 }
 
-#[derive(serde::Serialize, Clone)]
-struct CandidateReport {
-    codec: &'static str,
-    probes: Vec<Probe>,
-    best_q: Option<f32>,
-    best_bytes: Option<usize>,
-    millis: u128,
-}
-
-#[derive(serde::Serialize, Clone)]
-struct FileReport {
-    path: String,
-    format: Format,
-    width: usize,
-    height: usize,
-    dpr: f32,
-    constraints: Constraints,
-    orig_bytes: usize,
-    /// Winner (None → keep original).
-    chosen: Option<Chosen>,
-    candidates: Vec<CandidateReport>,
-    millis: u128,
-}
-
-#[derive(serde::Serialize, Clone)]
-struct Chosen {
-    codec: &'static str,
-    q: Option<f32>,
-    bytes: usize,
-    savings_pct: f64,
-    scores: Scores,
-}
-
-/// DPR from a density suffix in the file name: `@2x`, `_2x`, `@1.5x`, also
-/// when followed by a bundler hash (`name@2x-BWxbY6T8.png`). Last match wins.
-fn dpr_from_name(p: &Path) -> f32 {
-    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let b = name.as_bytes();
-    let mut found = 1.0;
-    for (i, &c) in b.iter().enumerate() {
-        if c != b'@' && c != b'_' {
-            continue;
-        }
-        let rest = &name[i + 1..];
-        let num_len = rest.bytes().take_while(|c| c.is_ascii_digit() || *c == b'.').count();
-        if num_len == 0 || rest.as_bytes().get(num_len) != Some(&b'x') {
-            continue;
-        }
-        let after = rest.as_bytes().get(num_len + 1);
-        if !after.is_none_or(|c| matches!(c, b'.' | b'-' | b'_' | b'@')) {
-            continue;
-        }
-        if let Ok(v) = rest[..num_len].parse::<f32>()
-            && (1.0..=4.0).contains(&v)
-        {
-            found = v;
-        }
-    }
-    found
-}
-
-fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Vec<u8>>)> {
-    let t0 = std::time::Instant::now();
-    let src = Source::load(path)?;
-    let (px, fmt, orig, meta) = (&src.pixels, src.format, &src.data, &src.meta);
-    if fmt == Format::Gif {
-        bail!("GIF is not supported yet");
-    }
-    if meta.cmyk {
-        bail!("CMYK JPEG is not supported (re-encoding to RGB would change its colors)");
-    }
-    // Only the first frame is decoded, so lossy paths would drop animation.
-    // Animated PNG can still be recompressed losslessly; others are skipped.
-    if meta.animated && fmt != Format::Png {
-        bail!("animated {fmt:?} is not supported yet");
-    }
-    let dpr = st.dpr.unwrap_or_else(|| dpr_from_name(path));
-    let c = Constraints { target: st.target, full_res_floor: st.full_res_floor, butteraugli_max: st.butteraugli_max };
-    let reference = Reference::new(px, dpr, st.butteraugli_max.is_some(), meta.icc.as_deref())?;
-    let out_meta = meta.for_output();
-    let meta = &out_meta;
-
-    let mut candidates = Vec::new();
-    // (codec, q, bytes, scores)
-    let mut pool: Vec<(&'static str, Option<f32>, Vec<u8>, Scores)> = Vec::new();
-
-    if let Some(r) = codecs::lossless(fmt, px, orig, meta) {
-        let data = r?;
-        let s = Scores { eff: 100.0, full: 100.0, butteraugli: Some(0.0) };
-        candidates.push(CandidateReport {
-            codec: "lossless",
-            probes: vec![],
-            best_q: None,
-            best_bytes: Some(data.len()),
-            millis: 0,
-        });
-        pool.push(("lossless", None, data, s));
-    }
-    let lossy = if meta.animated || st.lossless_only {
-        vec![]
-    } else {
-        codecs::lossy_for(fmt, px, st.avif_speed, st.png_lossy)
-    };
-    for codec in lossy {
-        let o = search::search(codec.as_ref(), px, meta, &reference, &c, st.max_iters)?;
-        let (best_q, best_bytes) = match &o.best {
-            Some((i, d)) => (Some(o.probes[*i].q), Some(d.len())),
-            None => (None, None),
-        };
-        if let Some((i, d)) = o.best {
-            pool.push((o.codec, Some(o.probes[i].q), d, o.probes[i].scores));
-        }
-        candidates.push(CandidateReport { codec: o.codec, probes: o.probes, best_q, best_bytes, millis: o.millis });
-    }
-
-    pool.sort_by_key(|(_, _, d, _)| d.len());
-    let mut out = None;
-    let chosen = pool.into_iter().next().and_then(|(codec, q, data, scores)| {
-        let savings_pct = 100.0 * (1.0 - data.len() as f64 / orig.len() as f64);
-        let saved_bytes = orig.len() as i64 - data.len() as i64;
-        (savings_pct >= st.min_savings_pct && saved_bytes >= st.min_savings_bytes as i64).then(|| {
-            let ch = Chosen { codec, q, bytes: data.len(), savings_pct, scores };
-            out = Some(data);
-            ch
-        })
-    });
-    Ok((
-        FileReport {
-            path: path.display().to_string(),
-            format: fmt,
-            width: px.width,
-            height: px.height,
-            dpr,
-            constraints: c,
-            orig_bytes: orig.len(),
-            chosen,
-            candidates,
-            millis: t0.elapsed().as_millis(),
-        },
-        out,
-    ))
-}
-
-fn is_image_path(p: &Path) -> bool {
-    matches!(
-        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-        Some("jpg" | "jpeg" | "png" | "webp" | "avif" | "gif")
-    )
-}
-
-/// Recursively collect image files, skipping hidden directories and node_modules.
-fn collect_images(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for e in std::fs::read_dir(dir)? {
-        let p = e?.path();
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if p.is_dir() {
-            if !name.starts_with('.') && name != "node_modules" && name != "target" {
-                collect_images(&p, out)?;
-            }
-        } else if is_image_path(&p) {
-            out.push(p);
-        }
-    }
-    Ok(())
-}
-
-/// Expand arguments: files as given, directories scanned recursively.
-fn expand(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for p in paths {
-        if p.is_dir() {
-            collect_images(p, &mut out)?;
-        } else {
-            out.push(p.clone());
-        }
-    }
-    out.sort();
-    out.dedup();
-    Ok(out)
-}
-
-enum Outcome {
-    Ignored,
-    Skipped(String),
-    Copy { key: String, from: String },
-    Done { key: String, report: Box<FileReport>, data: Option<Vec<u8>> },
-}
-
 fn run_optimize(
     files: Vec<PathBuf>,
     opts: &Opts,
@@ -434,111 +252,59 @@ fn run_optimize(
     let cfg = m.config()?;
     let mpath = m.path_with(&cfg);
     let mut manifest = manifest::Manifest::load(&mpath)?;
-    let outcomes: Vec<(PathBuf, Result<Outcome>)> = files
-        .par_iter()
-        .map(|f| {
-            let r = (|| {
-                let key = manifest::key(&m.root, f)?;
-                if cfg.is_ignored(&key) {
-                    return Ok(Outcome::Ignored);
-                }
-                let mut st = cfg.resolve(&key);
-                opts.apply(&mut st);
-                if st.skip {
-                    return Ok(Outcome::Skipped("skipped by config".into()));
-                }
-                let data = std::fs::read(f).with_context(|| format!("reading {}", f.display()))?;
-                if !force {
-                    match manifest.decide(&key, &manifest::sha256_hex(&data)) {
-                        manifest::Decision::Unchanged(st) => {
-                            return Ok(Outcome::Skipped(format!("unchanged since {st:?}").to_lowercase()));
-                        }
-                        manifest::Decision::CopyOf(from) => return Ok(Outcome::Copy { key, from }),
-                        manifest::Decision::Process => {}
-                    }
-                }
-                let (report, data) = optimize_one(f, &st)?;
-                Ok(Outcome::Done { key, report: Box::new(report), data })
-            })();
-            (f.clone(), r)
-        })
-        .collect();
+    let results = run::process(&files, &m.root, &cfg, &manifest, &|s| opts.apply(s), force);
 
-    let (mut written, mut kept, mut skipped, mut failed, mut ignored) = (0, 0, 0, 0, 0);
-    let (mut before, mut after) = (0u64, 0u64);
-    for (f, r) in outcomes {
-        match r {
-            Err(e) => {
-                failed += 1;
-                eprintln!("{}: not processed: {e:#}", f.display());
-            }
-            Ok(Outcome::Ignored) => ignored += 1,
-            Ok(Outcome::Skipped(why)) => {
-                skipped += 1;
-                if !json {
-                    println!("{}  {why}", f.display());
-                }
-            }
-            Ok(Outcome::Copy { key, from }) => {
-                skipped += 1;
-                if !json {
-                    println!("{}  same content as {from}", f.display());
-                }
-                manifest.record_copy(&key, &from);
-            }
-            Ok(Outcome::Done { key, report, data }) => {
+    for r in &results {
+        let f = r.path.display();
+        match &r.item {
+            Item::Ignored => {}
+            Item::Failed(e) => eprintln!("{f}: not processed: {e}"),
+            Item::SkippedByConfig if !json => println!("{f}  skipped by config"),
+            Item::Final(st) if !json => println!("{f}  unchanged since {}", format!("{st:?}").to_lowercase()),
+            Item::Copy { from } if !json => println!("{f}  same content as {from}"),
+            Item::SkippedByConfig | Item::Final(_) | Item::Copy { .. } => {}
+            Item::Optimized { report, data } => {
                 if json {
-                    println!("{}", serde_json::to_string(&report)?);
+                    println!("{}", serde_json::to_string(report)?);
                 } else {
-                    print_report(&report);
+                    print_report(report);
                 }
-                before += report.orig_bytes as u64;
-                let entry = match (&report.chosen, &data) {
-                    (Some(c), Some(d)) => {
-                        written += 1;
-                        after += d.len() as u64;
-                        if in_place {
-                            manifest::write_atomic(&f, d)?;
-                        } else if let Some(dir) = &out_dir {
-                            std::fs::create_dir_all(dir)?;
-                            std::fs::write(dir.join(f.file_name().unwrap()), d)?;
-                        }
-                        manifest::Entry {
-                            sha256: manifest::sha256_hex(d),
-                            bytes: d.len() as u64,
-                            status: manifest::Status::Optimized,
-                            codec: Some(c.codec.to_string()),
-                            q: c.q,
-                            target: Some(report.constraints.target),
-                            dpr: Some(report.dpr),
-                            score: Some((c.scores.eff * 10.0).round() / 10.0),
-                            original_bytes: Some(report.orig_bytes as u64),
-                        }
-                    }
-                    _ => {
-                        kept += 1;
-                        after += report.orig_bytes as u64;
-                        let orig = std::fs::read(&f)?;
-                        manifest::Entry {
-                            target: Some(report.constraints.target),
-                            dpr: Some(report.dpr),
-                            status: manifest::Status::Kept,
-                            ..manifest::Entry::adopted(&orig)
-                        }
-                    }
-                };
-                manifest.files.insert(key, entry);
+                if in_place {
+                    manifest::write_atomic(&r.path, data)?;
+                } else if let Some(dir) = &out_dir {
+                    std::fs::create_dir_all(dir)?;
+                    std::fs::write(dir.join(r.path.file_name().unwrap()), data)?;
+                }
+            }
+            Item::Kept { report, .. } => {
+                if json {
+                    println!("{}", serde_json::to_string(report)?);
+                } else {
+                    print_report(report);
+                }
             }
         }
     }
+    let outside = results.iter().filter(|r| !r.in_repo).count();
+    if in_place && outside > 0 {
+        eprintln!("note: {outside} file(s) outside --root {} are not recorded in the manifest", m.root.display());
+    }
+    let t = run::Totals::of(&results);
     if in_place {
+        run::record(&mut manifest, &results);
         manifest.save(&mpath)?;
     }
+    let extra = |n: usize, what: &str| if n > 0 { format!(", {n} {what}") } else { String::new() };
     eprintln!(
-        "{written} optimized, {kept} kept, {skipped} already final, {failed} not processed{}; {:.1} KB → {:.1} KB{}",
-        if ignored > 0 { format!(", {ignored} ignored") } else { String::new() },
-        before as f64 / 1024.0,
-        after as f64 / 1024.0,
+        "{} optimized, {} kept, {} already final, {} not processed{}{}; {:.1} KB → {:.1} KB{}",
+        t.optimized,
+        t.kept,
+        t.already_final,
+        t.failed,
+        extra(t.skipped, "skipped"),
+        extra(t.ignored, "ignored"),
+        t.bytes_before as f64 / 1024.0,
+        t.bytes_after as f64 / 1024.0,
         if in_place { format!("; manifest: {}", mpath.display()) } else { " (dry run)".into() }
     );
     Ok(())
@@ -624,6 +390,7 @@ fn main() -> Result<()> {
             let dpr = dpr.unwrap_or_else(|| dpr_from_name(&original));
             crops::run(&original, &vs, &guide, css_width, css_height, dpr, &out)?;
         }
+        Cmd::Action => action::run()?,
         Cmd::Optimize { files, opts, out_dir, in_place, m, force, json } => {
             if files.is_empty() {
                 bail!("no files or directories given");
@@ -735,32 +502,6 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::dpr_from_name;
-    use std::path::Path;
-
-    #[test]
-    fn dpr_suffixes() {
-        for (name, dpr) in [
-            ("hero.png", 1.0),
-            ("hero@2x.png", 2.0),
-            ("hero@3x.webp", 3.0),
-            ("hero@1.5x.jpg", 1.5),
-            ("hero_2x.webp", 2.0),
-            ("banner--wide_2x.webp", 2.0),
-            ("card-img-3@2x-BWxbY6T8.jpg", 2.0),
-            ("name@2x__f1e52981.png", 2.0),
-            ("box_2xl.png", 1.0),
-            ("ratio_16x9.png", 1.0),
-            ("icon@10x.png", 1.0),
-            ("user@example.png", 1.0),
-        ] {
-            assert_eq!(dpr_from_name(Path::new(name)), dpr, "{name}");
-        }
-    }
 }
 
 fn print_report(r: &FileReport) {

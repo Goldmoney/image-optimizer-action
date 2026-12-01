@@ -1,0 +1,57 @@
+name: Perceptual Image Optimizer
+description: >-
+  Compresses JPEG, PNG, WebP and AVIF images to the smallest size that keeps a
+  perceptual quality target (SSIMULACRA2), scored at the size they are displayed.
+branding:
+  icon: image
+  color: green
+
+inputs:
+  github-token:
+    description: Token used to read the pull request, commit results and comment.
+    default: ${{ github.token }}
+  config:
+    description: Config file path, relative to the repository root. Defaults to .github/image-optimizer.yml when present.
+    default: ""
+  paths:
+    description: Space-separated directories (or files) to scan on non-pull-request runs.
+    default: "."
+  scope:
+    description: >-
+      `auto`: changed images on pull requests, everything under `paths` otherwise.
+      `changed`: only pull requests' changed images. `all`: everything under `paths`, always.
+    default: auto
+  commit:
+    description: Commit optimized files (to the PR branch, or to `branch` with a pull request). `false` only reports.
+    default: "true"
+  comment:
+    description: Post or update one summary comment on pull requests.
+    default: "true"
+  branch:
+    description: Branch for results of non-pull-request runs (force-updated; a pull request is opened from it).
+    default: image-optimizer/optimize
+  commit-message:
+    description: Commit message (and pull request title on non-pull-request runs).
+    default: Optimize images
+  target:
+    description: Override the SSIMULACRA2 target from the config for this run.
+    default: ""
+
+outputs:
+  optimized:
+    description: Number of images optimized.
+  bytes-saved:
+    description: Bytes saved across optimized images.
+  committed:
+    description: "`true` if a commit was made."
+  commit-sha:
+    description: SHA of the commit, if one was made.
+  pull-request-url:
+    description: Pull request opened or updated on non-pull-request runs.
+
+runs:
+  using: docker
+  # TODO before v1: publish the image to a registry and reference it here
+  # (image: docker://ghcr.io/<owner>/image-optimizer-action:1.0.0) so runs
+  # pull a ~120 MB image instead of compiling the codecs (~10 min) every time.
+  image: Dockerfile

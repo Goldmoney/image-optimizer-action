@@ -45,6 +45,47 @@ animated WebP/AVIF/GIF. Animated PNG gets lossless recompression only.
 
 `imgopt meta FILE...` prints what is read from each file.
 
+## GitHub Action
+
+```yaml
+# .github/workflows/optimize-images.yml (full example: docs/example-workflow.yml)
+on:
+  pull_request:
+    paths: ["**.jpg", "**.jpeg", "**.png", "**.webp", "**.avif", "**.gif"]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  optimize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: OWNER/image-optimizer-action@v1
+```
+
+| event | images | result |
+|---|---|---|
+| pull request from the same repo | the PR's added/modified/renamed images | one commit on the PR branch + one PR comment, updated on every run |
+| pull request from a fork | same | report only (job summary; comment if the token allows) |
+| `workflow_dispatch`, `schedule`, `push` | everything under `paths` | commit to `image-optimizer/optimize` (force-updated) and open/update a PR |
+
+Commits go through the Git Data API on top of the PR head (or the triggering
+commit), so the default `actions/checkout` (which checks out a merge commit on
+pull requests) works, and commits made with `GITHUB_TOKEN` are signed by
+GitHub and don't trigger new workflow runs. If the branch moves during a run,
+nothing is committed and the next run picks the files up.
+
+Inputs: `github-token`, `config`, `paths`, `scope` (auto/changed/all),
+`commit`, `comment`, `branch`, `commit-message`, `target`. Outputs:
+`optimized`, `bytes-saved`, `committed`, `commit-sha`, `pull-request-url`.
+See [`action.yml`](action.yml).
+
+Pull requests opened by `GITHUB_TOKEN` don't run other workflows (CI); pass a
+token from a GitHub App or a PAT in `github-token` if they should. Opening
+pull requests also needs "Allow GitHub Actions to create and approve pull
+requests" in the repository's Actions settings.
+
 ## Configuration (`.github/image-optimizer.yml`)
 
 All keys are optional; see [`image-optimizer.example.yml`](image-optimizer.example.yml)

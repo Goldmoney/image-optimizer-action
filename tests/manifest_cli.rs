@@ -161,3 +161,17 @@ rules:
     let e = String::from_utf8_lossy(&out.stderr);
     assert!(e.contains("image-optimizer.yml") && e.contains("taget"), "{e}");
 }
+
+#[test]
+fn files_outside_root_are_optimized_but_not_recorded() {
+    let repo = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let f = elsewhere.path().join("x.jpg");
+    write_photo(&f, 11);
+    let (_, err) = imgopt(repo.path(), &["optimize", f.to_str().unwrap()]);
+    assert!(err.contains("1 optimized"), "{err}");
+    let (_, err) = imgopt(repo.path(), &["optimize", "--in-place", f.to_str().unwrap()]);
+    assert!(err.contains("1 optimized") && err.contains("not recorded in the manifest"), "{err}");
+    let m = std::fs::read_to_string(repo.path().join(".image-optimizer.lock.json")).unwrap();
+    assert!(!m.contains("x.jpg"), "{m}");
+}

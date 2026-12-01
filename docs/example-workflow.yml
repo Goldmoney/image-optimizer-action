@@ -1,0 +1,27 @@
+# .github/workflows/optimize-images.yml
+name: Optimize images
+
+on:
+  pull_request:
+    paths: ["**.jpg", "**.jpeg", "**.png", "**.webp", "**.avif", "**.gif"]
+  # Manual full-repository run: results arrive as a pull request.
+  workflow_dispatch:
+
+permissions:
+  contents: write        # commit optimized images
+  pull-requests: write   # PR comment / open a PR for manual runs
+
+# One run per branch at a time; a newer push supersedes an older run.
+concurrency:
+  group: optimize-images-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  optimize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: OWNER/image-optimizer-action@v1   # replace OWNER once published
+        # with:
+        #   target: 75             # override the config for this run
+        #   commit: false          # report only

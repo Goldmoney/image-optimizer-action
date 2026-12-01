@@ -67,7 +67,7 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Manifest {
     pub files: BTreeMap<String, Entry>,
 }
@@ -121,10 +121,14 @@ impl Manifest {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Manifest::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let d: OnDisk = serde_json::from_str(&text)
-            .with_context(|| format!("{} is not a valid manifest (merge conflict?)", path.display()))?;
+        Manifest::parse(&text, &path.display().to_string())
+    }
+
+    pub fn parse(text: &str, origin: &str) -> Result<Manifest> {
+        let d: OnDisk =
+            serde_json::from_str(text).with_context(|| format!("{origin} is not a valid manifest (merge conflict?)"))?;
         if d.version != VERSION {
-            bail!("{}: unsupported manifest version {}", path.display(), d.version);
+            bail!("{origin}: unsupported manifest version {}", d.version);
         }
         Ok(Manifest { files: d.files })
     }
