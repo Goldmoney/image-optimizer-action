@@ -45,6 +45,36 @@ animated WebP/AVIF/GIF. Animated PNG gets lossless recompression only.
 
 `imgopt meta FILE...` prints what is read from each file.
 
+## Manifest (`.image-optimizer.lock.json`)
+
+Lossy re-encoding is not idempotent: each pass is "≥ target relative to the
+previous version", so error accumulates. Forcing 5 passes over real
+originals took scores from ~80 to 55–73 (Calibre's history shows the same).
+
+The manifest stores the SHA-256 of every file imgopt wrote or decided to
+keep. A file is processed only if its content is not recorded:
+
+| situation | result |
+|---|---|
+| content matches the entry for its path | skipped ("already final") |
+| content matches another path's entry (moved/copied) | skipped, new path recorded |
+| new file, or edited by a human | optimized (or recorded as kept) |
+
+One entry per line, sorted by path, so PRs touching different images merge
+cleanly. A conflicted manifest fails loudly instead of being guessed at.
+
+```sh
+imgopt optimize --in-place assets/          # optimize + update manifest
+imgopt manifest init .                      # adopt a repo's existing images as-is
+imgopt manifest status assets/              # what would be processed
+imgopt manifest prune                       # drop entries for deleted files
+imgopt optimize --in-place --force a.png    # ignore the manifest for these files
+```
+
+When adopting imgopt in a repo whose images were already compressed (e.g.
+by calibre/image-actions), run `manifest init` first so existing images
+are not recompressed again.
+
 ## Usage
 
 ```sh

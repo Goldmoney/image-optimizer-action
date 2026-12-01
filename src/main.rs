@@ -1,11 +1,12 @@
 mod codecs;
 mod crops;
+mod manifest;
 mod meta;
 mod metric;
 mod pixels;
 mod search;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use metric::{Reference, Scores};
 use pixels::{Format, Pixels, Source};
@@ -45,6 +46,44 @@ struct Opts {
     avif_speed: i32,
 }
 
+#[derive(clap::Args, Clone)]
+struct ManifestArgs {
+    /// Manifest path (relative paths are resolved against --root).
+    #[arg(long, default_value = manifest::DEFAULT_PATH)]
+    manifest: PathBuf,
+    /// Repository root; manifest keys are paths relative to it.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+}
+
+impl ManifestArgs {
+    fn path(&self) -> PathBuf {
+        if self.manifest.is_absolute() { self.manifest.clone() } else { self.root.join(&self.manifest) }
+    }
+}
+
+#[derive(Subcommand)]
+enum ManifestCmd {
+    /// Record files as final without touching them (use once when adopting
+    /// imgopt in a repo whose images were already compressed elsewhere).
+    Init {
+        paths: Vec<PathBuf>,
+        #[command(flatten)]
+        m: ManifestArgs,
+    },
+    /// Remove entries for files that no longer exist.
+    Prune {
+        #[command(flatten)]
+        m: ManifestArgs,
+    },
+    /// Show what `optimize` would do with each file.
+    Status {
+        paths: Vec<PathBuf>,
+        #[command(flatten)]
+        m: ManifestArgs,
+    },
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Score a distorted image against an original.
@@ -58,14 +97,28 @@ enum Cmd {
     },
     /// Optimize files; dry run unless --out-dir is given.
     Optimize {
+        /// Files, or directories to scan recursively.
         files: Vec<PathBuf>,
         #[command(flatten)]
         opts: Opts,
         /// Write optimized files here (mirroring file names). Originals are never touched.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "in_place")]
         out_dir: Option<PathBuf>,
+        /// Replace files in place and update the manifest.
+        #[arg(long)]
+        in_place: bool,
+        #[command(flatten)]
+        m: ManifestArgs,
+        /// Process files even if the manifest says they are already final.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Manage the manifest of already-final files.
+    Manifest {
+        #[command(subcommand)]
+        cmd: ManifestCmd,
     },
     /// Print the metadata imgopt reads from (and would preserve in) each file.
     Meta { files: Vec<PathBuf> },
@@ -254,18 +307,159 @@ fn optimize_one(path: &Path, opts: &Opts, target: f64) -> Result<(FileReport, Op
     ))
 }
 
+fn is_image_path(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("jpg" | "jpeg" | "png" | "webp" | "avif" | "gif")
+    )
+}
+
+/// Recursively collect image files, skipping hidden directories and node_modules.
 fn collect_images(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for e in std::fs::read_dir(dir)? {
         let p = e?.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if p.is_dir() {
-            collect_images(&p, out)?;
-        } else if matches!(
-            p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-            Some("jpg" | "jpeg" | "png" | "webp" | "avif")
-        ) {
+            if !name.starts_with('.') && name != "node_modules" && name != "target" {
+                collect_images(&p, out)?;
+            }
+        } else if is_image_path(&p) {
             out.push(p);
         }
     }
+    Ok(())
+}
+
+/// Expand arguments: files as given, directories scanned recursively.
+fn expand(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            collect_images(p, &mut out)?;
+        } else {
+            out.push(p.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+enum Outcome {
+    Skipped(String),
+    Copy { key: String, from: String },
+    Done { key: String, report: Box<FileReport>, data: Option<Vec<u8>> },
+}
+
+fn run_optimize(
+    files: Vec<PathBuf>,
+    opts: &Opts,
+    out_dir: Option<PathBuf>,
+    in_place: bool,
+    m: &ManifestArgs,
+    force: bool,
+    json: bool,
+) -> Result<()> {
+    let files = expand(&files)?;
+    let mpath = m.path();
+    let mut manifest = manifest::Manifest::load(&mpath)?;
+    let outcomes: Vec<(PathBuf, Result<Outcome>)> = files
+        .par_iter()
+        .map(|f| {
+            let r = (|| {
+                let key = manifest::key(&m.root, f)?;
+                let data = std::fs::read(f).with_context(|| format!("reading {}", f.display()))?;
+                if !force {
+                    match manifest.decide(&key, &manifest::sha256_hex(&data)) {
+                        manifest::Decision::Unchanged(st) => {
+                            return Ok(Outcome::Skipped(format!("unchanged since {st:?}").to_lowercase()));
+                        }
+                        manifest::Decision::CopyOf(from) => return Ok(Outcome::Copy { key, from }),
+                        manifest::Decision::Process => {}
+                    }
+                }
+                let (report, data) = optimize_one(f, opts, opts.target)?;
+                Ok(Outcome::Done { key, report: Box::new(report), data })
+            })();
+            (f.clone(), r)
+        })
+        .collect();
+
+    let (mut written, mut kept, mut skipped, mut failed) = (0, 0, 0, 0);
+    let (mut before, mut after) = (0u64, 0u64);
+    for (f, r) in outcomes {
+        match r {
+            Err(e) => {
+                failed += 1;
+                eprintln!("{}: not processed: {e:#}", f.display());
+            }
+            Ok(Outcome::Skipped(why)) => {
+                skipped += 1;
+                if !json {
+                    println!("{}  {why}", f.display());
+                }
+            }
+            Ok(Outcome::Copy { key, from }) => {
+                skipped += 1;
+                if !json {
+                    println!("{}  same content as {from}", f.display());
+                }
+                manifest.record_copy(&key, &from);
+            }
+            Ok(Outcome::Done { key, report, data }) => {
+                if json {
+                    println!("{}", serde_json::to_string(&report)?);
+                } else {
+                    print_report(&report);
+                }
+                before += report.orig_bytes as u64;
+                let entry = match (&report.chosen, &data) {
+                    (Some(c), Some(d)) => {
+                        written += 1;
+                        after += d.len() as u64;
+                        if in_place {
+                            manifest::write_atomic(&f, d)?;
+                        } else if let Some(dir) = &out_dir {
+                            std::fs::create_dir_all(dir)?;
+                            std::fs::write(dir.join(f.file_name().unwrap()), d)?;
+                        }
+                        manifest::Entry {
+                            sha256: manifest::sha256_hex(d),
+                            bytes: d.len() as u64,
+                            status: manifest::Status::Optimized,
+                            codec: Some(c.codec.to_string()),
+                            q: c.q,
+                            target: Some(report.constraints.target),
+                            dpr: Some(report.dpr),
+                            score: Some((c.scores.eff * 10.0).round() / 10.0),
+                            original_bytes: Some(report.orig_bytes as u64),
+                        }
+                    }
+                    _ => {
+                        kept += 1;
+                        after += report.orig_bytes as u64;
+                        let orig = std::fs::read(&f)?;
+                        manifest::Entry {
+                            target: Some(report.constraints.target),
+                            dpr: Some(report.dpr),
+                            status: manifest::Status::Kept,
+                            ..manifest::Entry::adopted(&orig)
+                        }
+                    }
+                };
+                manifest.files.insert(key, entry);
+            }
+        }
+    }
+    if in_place {
+        manifest.save(&mpath)?;
+    }
+    eprintln!(
+        "{written} optimized, {kept} kept, {skipped} already final, {failed} not processed; {:.1} KB → {:.1} KB{}",
+        before as f64 / 1024.0,
+        after as f64 / 1024.0,
+        if in_place { format!("; manifest: {}", mpath.display()) } else { " (dry run)".into() }
+    );
     Ok(())
 }
 
@@ -348,25 +542,48 @@ fn main() -> Result<()> {
             let dpr = dpr.unwrap_or_else(|| dpr_from_name(&original));
             crops::run(&original, &vs, &guide, css_width, css_height, dpr, &out)?;
         }
-        Cmd::Optimize { files, opts, out_dir, json } => {
-            let results: Vec<_> = files.par_iter().map(|f| (f, optimize_one(f, &opts, opts.target))).collect();
-            for (f, r) in results {
-                match r {
-                    Err(e) => eprintln!("{}: skipped: {e:#}", f.display()),
-                    Ok((rep, data)) => {
-                        if json {
-                            println!("{}", serde_json::to_string(&rep)?);
-                        } else {
-                            print_report(&rep);
-                        }
-                        if let (Some(dir), Some(data)) = (&out_dir, data) {
-                            std::fs::create_dir_all(dir)?;
-                            std::fs::write(dir.join(f.file_name().unwrap()), data)?;
-                        }
+        Cmd::Optimize { files, opts, out_dir, in_place, m, force, json } => {
+            run_optimize(files, &opts, out_dir, in_place, &m, force, json)?;
+        }
+        Cmd::Manifest { cmd } => match cmd {
+            ManifestCmd::Init { paths, m } => {
+                let mut man = manifest::Manifest::load(&m.path())?;
+                let (mut added, mut present) = (0, 0);
+                for f in expand(&paths)? {
+                    let key = manifest::key(&m.root, &f)?;
+                    if man.files.contains_key(&key) {
+                        present += 1;
+                        continue;
                     }
+                    man.files.insert(key, manifest::Entry::adopted(&std::fs::read(&f)?));
+                    added += 1;
+                }
+                man.save(&m.path())?;
+                eprintln!("adopted {added} files ({present} already recorded); manifest: {}", m.path().display());
+            }
+            ManifestCmd::Prune { m } => {
+                let mut man = manifest::Manifest::load(&m.path())?;
+                let gone = man.prune(&m.root);
+                for k in &gone {
+                    println!("removed {k}");
+                }
+                man.save(&m.path())?;
+                eprintln!("{} entries removed", gone.len());
+            }
+            ManifestCmd::Status { paths, m } => {
+                let man = manifest::Manifest::load(&m.path())?;
+                for f in expand(&paths)? {
+                    let key = manifest::key(&m.root, &f)?;
+                    let d = man.decide(&key, &manifest::sha256_hex(&std::fs::read(&f)?));
+                    let s = match d {
+                        manifest::Decision::Unchanged(st) => format!("final ({st:?})").to_lowercase(),
+                        manifest::Decision::CopyOf(from) => format!("final (copy of {from})"),
+                        manifest::Decision::Process => "will be optimized".into(),
+                    };
+                    println!("{key}  {s}");
                 }
             }
-        }
+        },
         Cmd::Bench { dir, targets, opts, out, baselines: bl, match_baseline } => {
             let dirs: Vec<(String, PathBuf)> = bl
                 .iter()
