@@ -1,7 +1,7 @@
 //! Decoded image buffer shared by all codecs and metrics.
 
 use crate::meta::{self, Metadata};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::path::Path;
 
 /// 8-bit RGBA (non-premultiplied) in the file's own color space, plus the
@@ -40,6 +40,22 @@ impl Format {
         }
     }
 }
+
+/// The image is below the 8×8 minimum the perceptual metrics need (e.g. a
+/// 1×1 placeholder). Not an error worth reporting: there is nothing to gain.
+#[derive(Debug)]
+pub struct TooSmall {
+    pub width: usize,
+    pub height: usize,
+}
+
+impl std::fmt::Display for TooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "too small to optimize ({}x{})", self.width, self.height)
+    }
+}
+
+impl std::error::Error for TooSmall {}
 
 /// A source image ready for optimization.
 pub struct Source {
@@ -92,7 +108,7 @@ impl Pixels {
             }
         };
         if px.width < 8 || px.height < 8 {
-            bail!("image too small for perceptual metrics ({}x{})", px.width, px.height);
+            return Err(TooSmall { width: px.width, height: px.height }.into());
         }
         Ok((px, fmt))
     }

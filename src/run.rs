@@ -198,6 +198,8 @@ pub enum Item {
     Ignored,
     /// `skip: true` in a matching rule.
     SkippedByConfig,
+    /// Below 8×8 pixels (placeholders, spacers): left as is.
+    TooSmall(String),
     /// Manifest says the content is already final.
     Final(Status),
     /// Same content as an already-final file elsewhere.
@@ -260,7 +262,10 @@ pub fn process(
                     _ => Item::Kept { report: Box::new(report), sha256: sha },
                 })
             })()
-            .unwrap_or_else(|e| Item::Failed(format!("{e:#}")));
+            .unwrap_or_else(|e| match e.downcast_ref::<crate::pixels::TooSmall>() {
+                Some(t) => Item::TooSmall(t.to_string()),
+                None => Item::Failed(format!("{e:#}")),
+            });
             FileResult { path: f.clone(), key, in_repo, item }
         })
         .collect()
@@ -325,7 +330,7 @@ impl Totals {
         for r in results {
             match &r.item {
                 Item::Ignored => t.ignored += 1,
-                Item::SkippedByConfig => t.skipped += 1,
+                Item::SkippedByConfig | Item::TooSmall(_) => t.skipped += 1,
                 Item::Final(_) | Item::Copy { .. } => t.already_final += 1,
                 Item::Failed(_) => t.failed += 1,
                 Item::Optimized { report, data } => {

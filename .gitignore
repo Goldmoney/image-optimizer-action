@@ -5,3 +5,4 @@ dev-env.sh
 corpus-v1/
 *.log
 corpus-full/
+cdn-testset/

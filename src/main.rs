@@ -260,9 +260,10 @@ fn run_optimize(
             Item::Ignored => {}
             Item::Failed(e) => eprintln!("{f}: not processed: {e}"),
             Item::SkippedByConfig if !json => println!("{f}  skipped by config"),
+            Item::TooSmall(why) if !json => println!("{f}  {why}"),
             Item::Final(st) if !json => println!("{f}  unchanged since {}", format!("{st:?}").to_lowercase()),
             Item::Copy { from } if !json => println!("{f}  same content as {from}"),
-            Item::SkippedByConfig | Item::Final(_) | Item::Copy { .. } => {}
+            Item::SkippedByConfig | Item::TooSmall(_) | Item::Final(_) | Item::Copy { .. } => {}
             Item::Optimized { report, data } => {
                 if json {
                     println!("{}", serde_json::to_string(report)?);

@@ -109,6 +109,7 @@ pub fn markdown(results: &[FileResult], ctx: &Context) -> String {
                 Item::Final(_) => "already optimized".to_string(),
                 Item::Copy { from } => format!("same content as `{}`", cell(from)),
                 Item::SkippedByConfig => "skipped by config".to_string(),
+                Item::TooSmall(why) => why.clone(),
                 Item::Failed(e) => format!("not processed: {}", cell(e)),
                 _ => return None,
             };

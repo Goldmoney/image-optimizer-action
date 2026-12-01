@@ -28,6 +28,8 @@ import subprocess
 from collections import Counter
 
 DEFAULT_REENCODE = [r"^Optimised images with calibre/image-actions", r"^Compress Images$"]
+# Add patterns for any manual re-encode commits too, e.g. r"^perf: re-encode" — as long as
+# they re-encoded from an earlier version in git history, walking back through them is correct.
 EXTS = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif")
 
 
@@ -67,7 +69,7 @@ def main():
     reencode = set()
     for pat in patterns:
         reencode |= set(git(a.repo, "log", "--all", "--format=%H", "-E", f"--grep={pat}").split())
-    for c in reencode:
+    for c in sorted(reencode):  # deterministic labels when two commits produced the same blob
         subject = git(a.repo, "log", "-1", "--format=%s", c).strip()
         for src, dst in changes(c):
             produced.setdefault(dst, (src, subject))
