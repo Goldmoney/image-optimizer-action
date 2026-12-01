@@ -12,6 +12,14 @@ crc32fast = "1.5.6"
 globset = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 imagequant = "4"
+# jpegli 0.1.0 bundles jpegli from libjxl 0.10.2 (2024); jpegli now lives in
+# github.com/google/jpegli (no releases yet). Reviewed through google/jpegli
+# c7d342c (2026-11-18): the later encoder changes are lint/build fixes, a
+# default chroma subsampling change (we can set subsampling explicitly), a
+# non-progressive-only compatibility fix and table hardening that only applies
+# to caller-supplied Huffman tables. Security fixes since are decoder-side; we
+# only use the encoder (progressive, optimized Huffman, RGB input). Revisit
+# when google/jpegli publishes a release.
 jpegli = "0.1"
 libavif-sys = { version = "0.18", default-features = false, features = ["codec-aom"] }
 libwebp-sys = "0.14"
