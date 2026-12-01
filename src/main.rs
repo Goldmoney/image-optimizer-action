@@ -13,10 +13,10 @@ mod run;
 mod search;
 mod ssim2;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use metric::{Reference, Scores};
-use pixels::{Format, Pixels, Source};
+use pixels::{Format, Source};
 use rayon::prelude::*;
 use config::{Config, Settings};
 use run::{FileReport, Item, collect_images, dpr_from_name, expand, optimize_one};
@@ -35,13 +35,13 @@ struct Cli {
 /// (then built-in defaults: target 80, floor 60, min savings 5% / 1 KB).
 struct Opts {
     /// SSIMULACRA2 target at effective display scale.
-    #[arg(long)]
+    #[arg(long, value_parser = target_arg)]
     target: Option<f64>,
     /// Minimum full-resolution SSIMULACRA2 (only used when DPR > 1).
-    #[arg(long)]
+    #[arg(long, value_parser = |s: &str| ranged(s, 0.0, 100.0))]
     full_res_floor: Option<f64>,
     /// Device pixel ratio; default: from @2x/_2x filename suffix, else 1.
-    #[arg(long)]
+    #[arg(long, value_parser = |s: &str| ranged(s, 1.0f32, 4.0))]
     dpr: Option<f32>,
     /// Also require Butteraugli max-norm ≤ this (at effective scale).
     #[arg(long)]
@@ -52,10 +52,10 @@ struct Opts {
     /// ... and at least this many bytes.
     #[arg(long)]
     min_savings_bytes: Option<u64>,
-    #[arg(long)]
+    #[arg(long, value_parser = |s: &str| ranged(s, 1usize, 100))]
     max_iters: Option<usize>,
     /// libaom speed (0 slowest/best .. 10 fastest).
-    #[arg(long)]
+    #[arg(long, value_parser = |s: &str| ranged(s, 0i32, 10))]
     avif_speed: Option<i32>,
     /// Only lossless recompression (e.g. for files a CDN re-encodes anyway).
     #[arg(long)]
@@ -204,7 +204,7 @@ enum Cmd {
         #[arg(long)]
         at_map: Option<PathBuf>,
         /// Override cdn.target from the config.
-        #[arg(long)]
+        #[arg(long, value_parser = target_arg)]
         target: Option<f64>,
         #[arg(long)]
         map: Option<PathBuf>,
@@ -277,8 +277,45 @@ fn run_optimize(
     let files = expand(&files)?;
     let cfg = m.config()?;
     let mpath = m.path_with(&cfg);
-    let mut manifest = manifest::Manifest::load(&mpath)?;
+    let manifest = manifest::Manifest::load(&mpath)?;
     let results = run::process(&files, &m.root, &cfg, &manifest, &|s| opts.apply(s), force);
+
+    // Write everything and save the manifest before printing: a failed write
+    // or a closed stdout (`| head` makes println! panic) must not leave
+    // replaced files unrecorded, or the next run would recompress them.
+    let mut write_error = None;
+    for r in &results {
+        let Item::Optimized { data, .. } = &r.item else { continue };
+        let written = if in_place {
+            manifest::write_atomic(&r.path, data)
+        } else if let Some(dir) = &out_dir {
+            // Mirror the path relative to --root (files outside it: name only).
+            let rel = if r.in_repo { Some(PathBuf::from(&r.key)) } else { r.path.file_name().map(PathBuf::from) };
+            match rel {
+                Some(rel) => {
+                    let dst = dir.join(rel);
+                    dst.parent()
+                        .map_or(Ok(()), std::fs::create_dir_all)
+                        .and_then(|_| std::fs::write(&dst, data))
+                        .with_context(|| format!("writing {}", dst.display()))
+                }
+                None => Err(anyhow::anyhow!("no file name")),
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(e) = written {
+            eprintln!("{}: {e:#}", r.path.display());
+            write_error.get_or_insert(e);
+        }
+    }
+    if in_place {
+        // Record into the manifest as it is now on disk: another run (e.g. a
+        // parallel pre-commit hook) may have saved its own entries meanwhile.
+        let mut current = manifest::Manifest::load(&mpath)?;
+        run::record(&mut current, &results);
+        current.save(&mpath)?;
+    }
 
     for r in &results {
         let f = r.path.display();
@@ -288,25 +325,9 @@ fn run_optimize(
             Item::SkippedByConfig if !json => println!("{f}  skipped by config"),
             Item::TooSmall(why) if !json => println!("{f}  {why}"),
             Item::Final(st) if !json => println!("{f}  unchanged since {}", format!("{st:?}").to_lowercase()),
-            Item::Copy { from } if !json => println!("{f}  same content as {from}"),
+            Item::Copy { from, .. } if !json => println!("{f}  same content as {from}"),
             Item::SkippedByConfig | Item::TooSmall(_) | Item::Final(_) | Item::Copy { .. } => {}
-            Item::Optimized { report, data } => {
-                if json {
-                    println!("{}", serde_json::to_string(report)?);
-                } else {
-                    print_report(report);
-                }
-                if in_place {
-                    manifest::write_atomic(&r.path, data)?;
-                } else if let Some(dir) = &out_dir {
-                    // Mirror the path relative to --root (files outside it: name only).
-                    let rel = if r.in_repo { PathBuf::from(&r.key) } else { PathBuf::from(r.path.file_name().unwrap()) };
-                    let dst = dir.join(rel);
-                    std::fs::create_dir_all(dst.parent().unwrap())?;
-                    std::fs::write(dst, data)?;
-                }
-            }
-            Item::Kept { report, .. } => {
+            Item::Optimized { report, .. } | Item::Kept { report, .. } => {
                 if json {
                     println!("{}", serde_json::to_string(report)?);
                 } else {
@@ -320,10 +341,6 @@ fn run_optimize(
         eprintln!("note: {outside} file(s) outside --root {} are not recorded in the manifest", m.root.display());
     }
     let t = run::Totals::of(&results);
-    if in_place {
-        run::record(&mut manifest, &results);
-        manifest.save(&mpath)?;
-    }
     let extra = |n: usize, what: &str| if n > 0 { format!(", {n} {what}") } else { String::new() };
     eprintln!(
         "{} optimized, {} kept, {} already final, {} not processed{}{}; {:.1} KB → {:.1} KB{}",
@@ -335,9 +352,16 @@ fn run_optimize(
         extra(t.ignored, "ignored"),
         t.bytes_before as f64 / 1024.0,
         t.bytes_after as f64 / 1024.0,
-        if in_place { format!("; manifest: {}", mpath.display()) } else { " (dry run)".into() }
+        match (&out_dir, in_place) {
+            (_, true) => format!("; manifest: {}", mpath.display()),
+            (Some(d), false) => format!("; written to {}", d.display()),
+            (None, false) => " (dry run)".into(),
+        }
     );
-    Ok(())
+    match write_error {
+        Some(e) => Err(e.context("some optimized files could not be written")),
+        None => Ok(()),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -372,8 +396,9 @@ fn baselines(path: &Path, rel: &Path, dirs: &[(String, PathBuf)], opts: &Opts) -
         }
     }
     for (name, dir) in dirs {
-        let (b, _, data) = Pixels::load(&dir.join(rel))?;
-        out.push(Baseline { name: name.clone(), bytes: data.len(), scores: r.score(&b, None)? });
+        let b = Source::load(&dir.join(rel))?;
+        let scores = r.score_foreign(&b.pixels, b.meta.icc.as_deref(), None)?;
+        out.push(Baseline { name: name.clone(), bytes: b.data.len(), scores });
     }
     Ok(out)
 }
@@ -382,8 +407,9 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Score { original, distorted, dpr, butteraugli } => {
             let a = Source::load(&original)?;
-            let (b, _, _) = Pixels::load(&distorted)?;
-            let s = Reference::new(&a.pixels, dpr, butteraugli, a.meta.icc.as_deref())?.score(&b, None)?;
+            let b = Source::load(&distorted)?;
+            let r = Reference::new(&a.pixels, dpr, butteraugli, a.meta.icc.as_deref())?;
+            let s = r.score_foreign(&b.pixels, b.meta.icc.as_deref(), None)?;
             println!("{}", serde_json::to_string_pretty(&s)?);
         }
         Cmd::Meta { files } => {
@@ -405,6 +431,8 @@ fn main() -> Result<()> {
                         "png_color_chunks": m.png_color_chunks.iter().map(|(t, _)| String::from_utf8_lossy(t).into_owned()).collect::<Vec<_>>(),
                         "animated": m.animated,
                         "cmyk": m.cmyk,
+                        "cicp": m.cicp,
+                        "gain_map": m.gain_map,
                     })
                 );
             }
@@ -521,7 +549,7 @@ fn main() -> Result<()> {
                     let d = man.decide(&key, &manifest::sha256_hex(&std::fs::read(&f)?));
                     let s = match d {
                         manifest::Decision::Unchanged(st) => format!("final ({st:?})").to_lowercase(),
-                        manifest::Decision::CopyOf(from) => format!("final (copy of {from})"),
+                        manifest::Decision::CopyOf(from, _) => format!("final (copy of {from})"),
                         manifest::Decision::Process => "will be optimized".into(),
                     };
                     println!("{key}  {s}");
@@ -579,6 +607,22 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn target_arg(s: &str) -> std::result::Result<f64, String> {
+    config::parse_target(s).map_err(|e| e.to_string())
+}
+
+/// The config file's ranges apply to command-line overrides too: a typo
+/// would otherwise be recorded in the manifest as a final decision.
+fn ranged<T>(s: &str, lo: T, hi: T) -> std::result::Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+{
+    match s.trim().parse::<T>() {
+        Ok(v) if v >= lo && v <= hi => Ok(v),
+        _ => Err(format!("must be a number between {lo} and {hi}")),
+    }
 }
 
 /// Quality recorded for assets that can't reach the target at any setting.

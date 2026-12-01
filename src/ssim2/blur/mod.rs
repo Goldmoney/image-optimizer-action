@@ -1,6 +1,7 @@
 mod gaussian;
 
 use gaussian::RecursiveGaussian;
+pub(crate) use gaussian::fma_available;
 
 /// Structure handling image blur.
 ///

@@ -4,15 +4,23 @@ use crate::pixels::Pixels;
 use anyhow::{Result, anyhow};
 use oxipng::{BitDepth, ColorType, Options, RawImage, StripChunks};
 
-fn oxi_opts(keep_icc: bool) -> Options {
+fn oxi_opts(meta: &Metadata) -> Options {
     let mut o = Options::from_preset(4);
     // Keep chunks that affect rendering (color + APNG animation + pixel
     // density); drop text, time, EXIF (re-added minimal) and the rest.
     // oxipng's own `Safe` set would drop gAMA and cHRM.
     let mut keep: oxipng::IndexSet<[u8; 4]> = PNG_COLOR_CHUNKS.into_iter().collect();
     keep.extend([*b"pHYs", *b"acTL", *b"fcTL", *b"fdAT"]);
-    if keep_icc {
+    if let Some(icc) = &meta.icc {
         keep.insert(*b"iCCP");
+        // With an sRGB chunk also kept, oxipng drops the iCCP ("files aren't
+        // supposed to have both"), but viewers give the profile precedence
+        // (PNG 3rd ed. §4.3). For a real (non-sRGB) profile, drop the sRGB
+        // chunk instead. (An sRGB-like profile may still become an sRGB chunk.)
+        let has_srgb = meta.png_color_chunks.iter().any(|(t, _)| t == b"sRGB");
+        if has_srgb && !crate::metric::icc_is_srgb_equivalent(icc) {
+            keep.shift_remove(b"sRGB");
+        }
     }
     o.strip = StripChunks::Keep(keep);
     o
@@ -20,7 +28,7 @@ fn oxi_opts(keep_icc: bool) -> Options {
 
 /// Pixel-exact recompression of the original file (APNG frames included).
 pub fn lossless(original: &[u8], meta: &Metadata) -> Result<Vec<u8>> {
-    let png = oxipng::optimize_from_memory(original, &oxi_opts(meta.icc.is_some())).map_err(|e| anyhow!("oxipng: {e}"))?;
+    let png = oxipng::optimize_from_memory(original, &oxi_opts(meta)).map_err(|e| anyhow!("oxipng: {e}"))?;
     let extra: Vec<Vec<u8>> = meta.orientation_exif().iter().map(|e| meta::png_chunk(b"eXIf", e)).collect();
     Ok(meta::png_insert_before_idat(&png, &extra))
 }
@@ -69,7 +77,7 @@ impl LossyCodec for Palette {
         for (ty, body) in &meta.png_color_chunks {
             raw.add_png_chunk(*ty, body.clone());
         }
-        let png = raw.create_optimized_png(&oxi_opts(meta.icc.is_some())).map_err(|e| anyhow!("oxipng: {e}"))?;
+        let png = raw.create_optimized_png(&oxi_opts(meta)).map_err(|e| anyhow!("oxipng: {e}"))?;
         let extra: Vec<Vec<u8>> = meta.orientation_exif().iter().map(|e| meta::png_chunk(b"eXIf", e)).collect();
         Ok(meta::png_insert_before_idat(&png, &extra))
     }

@@ -1,8 +1,10 @@
 // Vendored from the `ssimulacra2` crate 0.5.1 (BSD-2-Clause, see LICENSE in
 // this directory). Changes: the rayon feature gate is always on, the test
-// module (which needs the crate's test images) is dropped, and
+// module (which needs the crate's test images) is dropped,
 // `Ssim2Reference` (bottom of this file) precomputes the source side so a
-// search scoring many candidates against one original does it only once.
+// search scoring many candidates against one original does it only once, and
+// the hot loops get FMA-enabled copies chosen at run time (see
+// `blur::fma_available`).
 
 
 mod blur;
@@ -136,6 +138,23 @@ where
 // The maximum pixel-wise difference has to be <= 1 for the ssim formula to make
 // sense.
 fn make_positive_xyb(xyb: &mut Xyb) {
+    #[cfg(target_arch = "x86_64")]
+    if blur::fma_available() {
+        // SAFETY: the CPU supports FMA (checked above).
+        return unsafe { make_positive_xyb_fma(xyb) };
+    }
+    make_positive_xyb_impl(xyb);
+}
+
+// imgopt: FMA-enabled copies of the hot loops, see `blur::fma_available`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn make_positive_xyb_fma(xyb: &mut Xyb) {
+    make_positive_xyb_impl(xyb);
+}
+
+#[inline(always)]
+fn make_positive_xyb_impl(xyb: &mut Xyb) {
     for pix in xyb.data_mut().iter_mut() {
         pix[2] = (pix[2] - pix[1]) + 0.55;
         pix[0] = (pix[0]).mul_add(14.0, 0.42);
@@ -204,6 +223,38 @@ fn downscale_by_2(in_data: &LinearRgb) -> LinearRgb {
 }
 
 fn ssim_map(
+    width: usize,
+    height: usize,
+    m1: &[Vec<f32>; 3],
+    m2: &[Vec<f32>; 3],
+    s11: &[Vec<f32>; 3],
+    s22: &[Vec<f32>; 3],
+    s12: &[Vec<f32>; 3],
+) -> [f64; 3 * 2] {
+    #[cfg(target_arch = "x86_64")]
+    if blur::fma_available() {
+        // SAFETY: the CPU supports FMA (checked above).
+        return unsafe { ssim_map_fma(width, height, m1, m2, s11, s22, s12) };
+    }
+    ssim_map_impl(width, height, m1, m2, s11, s22, s12)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn ssim_map_fma(
+    width: usize,
+    height: usize,
+    m1: &[Vec<f32>; 3],
+    m2: &[Vec<f32>; 3],
+    s11: &[Vec<f32>; 3],
+    s22: &[Vec<f32>; 3],
+    s12: &[Vec<f32>; 3],
+) -> [f64; 3 * 2] {
+    ssim_map_impl(width, height, m1, m2, s11, s22, s12)
+}
+
+#[inline(always)]
+fn ssim_map_impl(
     width: usize,
     height: usize,
     m1: &[Vec<f32>; 3],

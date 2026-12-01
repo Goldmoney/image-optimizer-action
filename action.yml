@@ -28,7 +28,9 @@ inputs:
     description: Post or update one summary comment on pull requests.
     default: "true"
   branch:
-    description: Branch for results of non-pull-request runs (force-updated; a pull request is opened from it).
+    description: >-
+      Branch for results of non-pull-request runs (force-updated; a pull request is opened from it).
+      Must not be the branch being optimized; use one per base branch.
     default: image-optimizer/optimize
   commit-message:
     description: Commit message (and pull request title on non-pull-request runs).

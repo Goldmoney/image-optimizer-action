@@ -95,14 +95,14 @@ pub fn run(
     let src = crate::pixels::Source::load(original)?;
     let (orig, orig_data) = (&src.pixels, &src.data);
     let reference = Reference::new(orig, dpr, false, src.meta.icc.as_deref())?;
-    let loaded: Vec<(String, Pixels, usize)> = variants
+    let loaded: Vec<(String, Pixels, usize, Option<Vec<u8>>)> = variants
         .iter()
         .map(|(l, p)| {
-            let (px, _, d) = Pixels::load(p)?;
-            if px.width != orig.width || px.height != orig.height {
+            let s = crate::pixels::Source::load(p)?;
+            if s.pixels.width != orig.width || s.pixels.height != orig.height {
                 bail!("{l}: dimensions differ from original");
             }
-            Ok((l.clone(), px, d.len()))
+            Ok((l.clone(), s.pixels, s.data.len(), s.meta.icc))
         })
         .collect::<Result<_>>()?;
 
@@ -118,11 +118,11 @@ pub fn run(
     let original_crop = save("original.webp", &crop(orig, x, y, w, h))?;
     let (th, scale) = thumbnail(orig, 640);
     let thumb = format!("thumb.webp");
-    std::fs::write(out.join(&thumb), crate::codecs::LossyCodec::encode(&webp::WebpLossy, &th, 82.0, &Default::default())?)?;
+    std::fs::write(out.join(&thumb), crate::codecs::LossyCodec::encode(&webp::WebpLossy::default(), &th, 82.0, &Default::default())?)?;
 
     let mut metas = Vec::new();
-    for (label, px, bytes) in &loaded {
-        let scores = reference.score(px, None)?;
+    for (label, px, bytes, icc) in &loaded {
+        let scores = reference.score_foreign(px, icc.as_deref(), None)?;
         let file = save(&format!("{label}.webp"), &crop(px, x, y, w, h))?;
         metas.push(VariantMeta { label: label.clone(), file, bytes: *bytes, scores });
     }

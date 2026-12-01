@@ -107,7 +107,7 @@ pub fn markdown(results: &[FileResult], ctx: &Context) -> String {
             let why = match &r.item {
                 Item::Kept { .. } => "kept: smaller version would save too little".to_string(),
                 Item::Final(_) => "already optimized".to_string(),
-                Item::Copy { from } => format!("same content as `{}`", cell(from)),
+                Item::Copy { from, .. } => format!("same content as `{}`", cell(from)),
                 Item::SkippedByConfig => "skipped by config".to_string(),
                 Item::TooSmall(why) => why.clone(),
                 Item::Failed(e) => format!("not processed: {}", cell(e)),

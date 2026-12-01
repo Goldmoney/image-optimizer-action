@@ -35,13 +35,17 @@ Kept: what changes how the image looks. Dropped: everything else.
 | ICC profile | verbatim, unless it is sRGB-equivalent (≤ 1.5 8-bit steps from sRGB on a test grid), since untagged = sRGB in browsers. In PNG it is kept anyway when gAMA/cHRM are present, because iCCP overrides them | – |
 | Orientation | as a one-tag EXIF block (JPEG APP1, PNG eXIf, WebP EXIF); AVIF uses irot/imir. Pixels are never rotated, so dimensions don't change | all other EXIF (camera, GPS, timestamps) |
 | PNG | sRGB, gAMA, cHRM, cICP, pHYs, APNG chunks | tEXt/zTXt/iTXt, tIME, others |
-| WebP / AVIF | ICC, orientation | XMP |
+| WebP / AVIF | ICC, orientation; AVIF also its color signaling (nclx primaries and transfer, e.g. Display P3) | XMP |
 
 Scoring converts both images to sRGB through the ICC profile, and 16-bit
 PNGs are scored from their 16-bit samples.
 
 Skipped with a reason: CMYK JPEG (re-encoding to RGB changes colors),
-animated WebP/AVIF/GIF. Animated PNG gets lossless recompression only.
+animated WebP/AVIF/GIF, HDR AVIF (PQ/HLG transfer), images with an HDR gain
+map (Ultra HDR / ISO 21496-1 JPEG, AVIF), and JPEG/WebP/AVIF with a non-RGB
+(e.g. grayscale) ICC profile, which the RGB re-encode can't carry. Animated
+PNG, and PNG with a grayscale profile, get lossless recompression only.
+Symbolic links are not followed when scanning directories.
 
 `imgopt meta FILE...` prints what is read from each file.
 
@@ -74,7 +78,16 @@ Commits go through the Git Data API on top of the PR head (or the triggering
 commit), so the default `actions/checkout` (which checks out a merge commit on
 pull requests) works, and commits made with `GITHUB_TOKEN` are signed by
 GitHub and don't trigger new workflow runs. If the branch moves during a run,
-nothing is committed and the next run picks the files up.
+nothing is committed and the next run picks the files up. Only files whose
+checkout content is the version committed at the PR head (or the triggering
+commit) are processed: untracked or generated files, symlinks and Git LFS
+files are skipped with a note, and so are files the checkout holds in another
+version (e.g. the base branch's, under `pull_request_target`). `scope: all` on
+a pull request scans everything under `paths` and commits to the PR branch.
+
+The `branch` of non-pull-request runs is force-updated, so it must not be the
+branch being optimized, and a run on another branch fails while that branch
+has an open pull request into a different base (use another `branch` per base).
 
 Inputs: `github-token`, `config`, `paths`, `scope` (auto/changed/all),
 `commit`, `comment`, `branch`, `commit-message`, `target`. Outputs:
@@ -169,10 +182,14 @@ python3 -I scripts/analyze.py bench-originals.jsonl corpus/manifest.json
 ## Vendored code
 
 `src/ssim2/` is the `ssimulacra2` crate 0.5.1 (BSD-2-Clause, license kept
-alongside) with one addition: `Ssim2Reference` precomputes the original's
+alongside) with two additions: `Ssim2Reference` precomputes the original's
 side of the metric (XYB pyramid, its blur and the blur of its square), so a
-search scoring several candidates against one original does that work once.
-A test checks it is bit-identical to the upstream function.
+search scoring several candidates against one original does that work once,
+and the hot loops (blur passes, SSIM map, XYB offset) are also compiled with
+FMA enabled and picked at run time when the CPU has it: `mul_add` otherwise
+becomes a library call that blocks vectorization (2–3× slower scoring). Both
+are bit-identical to the upstream function (tested; FMA is exactly rounded
+either way).
 
 ## Licensing note
 

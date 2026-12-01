@@ -1,8 +1,28 @@
 //! Minimal GitHub REST client: just what the action needs.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::fmt;
+use std::time::Duration;
+
+/// Retries per request, and the longest single wait.
+const RETRIES: u32 = 6;
+const MAX_WAIT: Duration = Duration::from_secs(15 * 60);
+/// Responses can carry base64 file contents (blob API, up to 100 MB files).
+const BODY_LIMIT: u64 = 256 << 20;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Why a failed request may be retried.
+enum Retry {
+    /// Network error or 5xx: short exponential backoff.
+    Transient,
+    /// Rate limited: wait as the server says (retry-after / quota reset), or
+    /// at least a minute, growing, when it doesn't.
+    RateLimited(Option<Duration>),
+}
 
 #[derive(Debug)]
 pub struct HttpError {
@@ -52,7 +72,45 @@ impl GitHub {
     }
 
     /// One request; returns (status, JSON body or Null, next-page URL).
+    /// Network errors, 5xx and rate limits are retried, so one hiccup (or
+    /// GitHub's secondary limit on content creation, which hundreds of blob
+    /// uploads reach) doesn't throw a long run away.
     fn send(&self, method: &'static str, path: &str, body: Option<&Value>) -> Result<(u16, Value, Option<String>)> {
+        // A lost response may hide a request that was carried out: repeat only
+        // what is safe to repeat (reads, ref/PR/comment updates, and blobs,
+        // trees and commits, which are content-addressed). Creating a comment,
+        // pull request or ref is retried only when it was refused (rate limit).
+        let path_only = path.split('?').next().unwrap_or(path);
+        let repeatable = method != "POST" || ["/git/blobs", "/git/trees", "/git/commits"].iter().any(|s| path_only.ends_with(s));
+        let mut attempt = 0;
+        loop {
+            match self.send_once(method, path, body) {
+                Err((e, Some(retry)))
+                    if attempt < RETRIES && (repeatable || matches!(retry, Retry::RateLimited(_))) =>
+                {
+                    let wait = match retry {
+                        Retry::Transient => Duration::from_secs(1 << attempt),
+                        Retry::RateLimited(Some(d)) => d,
+                        Retry::RateLimited(None) => Duration::from_secs(60 << attempt),
+                    }
+                    .min(MAX_WAIT);
+                    println!("{e:#}; retrying in {}s", wait.as_secs());
+                    std::thread::sleep(wait);
+                    attempt += 1;
+                }
+                r => return r.map_err(|(e, _)| e),
+            }
+        }
+    }
+
+    /// Err carries how to retry, if the failure is worth retrying.
+    #[allow(clippy::type_complexity)]
+    fn send_once(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> std::result::Result<(u16, Value, Option<String>), (anyhow::Error, Option<Retry>)> {
         let url = self.url(path);
         let auth = format!("Bearer {}", self.token);
         macro_rules! hdrs {
@@ -69,15 +127,34 @@ impl GitHub {
             ("PATCH", Some(b)) => hdrs!(self.agent.patch(&url)).send_json(b),
             ("PUT", Some(b)) => hdrs!(self.agent.put(&url)).send_json(b),
             _ => unreachable!("unsupported request {method}"),
-        }
-        .with_context(|| format!("GitHub API {method} {path}: request failed"))?;
+        };
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                let e = anyhow::Error::new(e).context(format!("GitHub API {method} {path}: request failed"));
+                return Err((e, Some(Retry::Transient)));
+            }
+        };
         let status = resp.status().as_u16();
-        let next = resp
-            .headers()
-            .get("link")
-            .and_then(|v| v.to_str().ok())
-            .and_then(next_link);
-        let text = resp.into_body().read_to_string().unwrap_or_default();
+        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let next = header("link").as_deref().and_then(next_link);
+        let after = header("retry-after").and_then(|v| v.trim().parse::<u64>().ok());
+        let reset = (header("x-ratelimit-remaining").as_deref() == Some("0"))
+            .then(|| header("x-ratelimit-reset").and_then(|v| v.trim().parse::<u64>().ok()))
+            .flatten()
+            .map(|t| t.saturating_sub(now_secs()) + 1);
+        let hint = after.or(reset).map(Duration::from_secs);
+        // A 2xx whose body can't be read must not pass as an empty success
+        // (a blob without its sha would become a tree entry that deletes).
+        let mut body = resp.into_body();
+        let text = match body.with_config().limit(BODY_LIMIT).read_to_string() {
+            Ok(t) => t,
+            Err(e) if (200..300).contains(&status) => {
+                let e = anyhow::Error::new(e).context(format!("GitHub API {method} {path}: reading the response"));
+                return Err((e, None));
+            }
+            Err(_) => String::new(),
+        };
         let json: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
         if !(200..300).contains(&status) {
             let message = json
@@ -85,7 +162,16 @@ impl GitHub {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| json.to_string());
-            return Err(HttpError { status, method, path: path.to_string(), message }.into());
+            let retry = match status {
+                500 | 502 | 503 | 504 => Some(Retry::Transient),
+                429 => Some(Retry::RateLimited(hint)),
+                // 403 is also "no permission": only retry what is a rate limit.
+                403 if hint.is_some() || message.to_ascii_lowercase().contains("rate limit") => {
+                    Some(Retry::RateLimited(hint))
+                }
+                _ => None,
+            };
+            return Err((HttpError { status, method, path: path.to_string(), message }.into(), retry));
         }
         Ok((status, json, next))
     }

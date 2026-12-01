@@ -64,6 +64,13 @@ impl LossyCodec for Avif {
                 im.transformFlags |= a::AVIF_TRANSFORM_IMIR as u32;
                 im.imir.axis = axis;
             }
+            // Keep the source's primaries and transfer (e.g. Display P3 in
+            // nclx): left unspecified, viewers would render the pixels as sRGB.
+            // The matrix only describes our own RGB<->YUV step, so it stays.
+            if let Some([primaries, transfer, _]) = meta.cicp {
+                im.colorPrimaries = primaries;
+                im.transferCharacteristics = transfer;
+            }
 
             let enc = Guard(a::avifEncoderCreate(), a::avifEncoderDestroy);
             let e = &mut *enc.0;
@@ -72,7 +79,10 @@ impl LossyCodec for Avif {
             e.quality = q.round() as i32;
             e.qualityAlpha = 100;
             e.maxThreads = 1; // parallelism comes from processing images concurrently
-            let (k, v) = (CString::new("tune")?, CString::new("iq")?);
+            // Color planes only ("c:"): a bare key also reaches the alpha
+            // encoder, where lossless alpha (qualityAlpha 100) rejects tune=iq
+            // and every image with transparency failed to encode.
+            let (k, v) = (CString::new("c:tune")?, CString::new("iq")?);
             check(a::avifEncoderSetCodecSpecificOption(enc.0, k.as_ptr(), v.as_ptr()), "tune=iq")?;
 
             let mut out: a::avifRWData = std::mem::zeroed();
@@ -105,6 +115,10 @@ pub fn metadata(data: &[u8]) -> Result<Metadata> {
             icc,
             orientation: meta::irot_imir_to_orientation(irot, imir),
             animated: d.imageCount > 1,
+            cicp: Some([im.colorPrimaries, im.transferCharacteristics, im.matrixCoefficients]),
+            // Set by the parser when the file has a gain map (`tmap`), even
+            // though only color and alpha are decoded.
+            gain_map: !im.gainMap.is_null(),
             ..Default::default()
         })
     }

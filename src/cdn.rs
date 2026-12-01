@@ -45,7 +45,8 @@ pub fn quality_for(key: &str, path: &Path, st: &Settings, at: Option<f32>, refer
     let meta = Default::default();
     let (quality, bytes, score) = match at {
         Some(q) => {
-            let (data, s, _, _) = search::evaluate(&CdnWebp, &src.pixels, &meta, &reference, q, None)?;
+            // Only `eff` is reported: skip the full-resolution score.
+            let (data, s, _, _) = search::evaluate(&CdnWebp, &src.pixels, &meta, &reference, q, Some(f64::INFINITY))?;
             (Some(q as u32), data.len(), s.eff)
         }
         None => {
@@ -55,7 +56,7 @@ pub fn quality_for(key: &str, path: &Path, st: &Settings, at: Option<f32>, refer
                 Some((i, d)) => (Some(o.probes[i].q as u32), d.len(), o.probes[i].scores.eff),
                 None => {
                     let top = CdnWebp.range().1;
-                    let (d, s, _, _) = search::evaluate(&CdnWebp, &src.pixels, &meta, &reference, top, None)?;
+                    let (d, s, _, _) = search::evaluate(&CdnWebp, &src.pixels, &meta, &reference, top, Some(f64::INFINITY))?;
                     (None, d.len(), s.eff)
                 }
             }

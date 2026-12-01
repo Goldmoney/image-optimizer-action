@@ -23,6 +23,18 @@ use std::path::Path;
 
 pub const DEFAULT_PATH: &str = ".github/image-optimizer.yml";
 
+/// Accepted SSIMULACRA2 targets, wherever a target comes from.
+pub const TARGET_RANGE: std::ops::RangeInclusive<f64> = 30.0..=100.0;
+
+/// Parse a target given on the command line or as an action input.
+pub fn parse_target(s: &str) -> Result<f64> {
+    let v: f64 = s.trim().parse().with_context(|| format!("target is not a number: {s:?}"))?;
+    if !TARGET_RANGE.contains(&v) {
+        bail!("target must be between {} and {}, got {s}", TARGET_RANGE.start(), TARGET_RANGE.end());
+    }
+    Ok(v)
+}
+
 /// Fully resolved settings for one file.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Settings {
@@ -174,7 +186,7 @@ impl Overrides {
             }
             Ok(())
         };
-        range(self.target, 30.0, 100.0, "target")?;
+        range(self.target, *TARGET_RANGE.start(), *TARGET_RANGE.end(), "target")?;
         range(self.full_res_floor, 0.0, 100.0, "fullResFloor")?;
         range(self.butteraugli_max, 0.1, 20.0, "butteraugliMax")?;
         if let Some(Dpr::Number(d)) = self.dpr
@@ -191,7 +203,7 @@ impl Overrides {
             bail!("{at}: avif.speed must be between 0 and 10, got {s}");
         }
         if let Some(c) = &self.cdn {
-            range(c.target, 30.0, 100.0, "cdn.target")?;
+            range(c.target, *TARGET_RANGE.start(), *TARGET_RANGE.end(), "cdn.target")?;
             if let Some(Dpr::Number(d)) = c.dpr
                 && !(1.0..=4.0).contains(&d)
             {

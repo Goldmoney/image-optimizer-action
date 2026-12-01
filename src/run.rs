@@ -83,6 +83,22 @@ pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Ve
     if meta.cmyk {
         bail!("CMYK JPEG is not supported (re-encoding to RGB would change its colors)");
     }
+    // HDR AVIF is decoded to 8-bit code values that the metric reads as sRGB,
+    // so its scores would mean nothing; leave it alone.
+    if let Some([_, transfer @ (16 | 18), _]) = meta.cicp {
+        bail!("HDR AVIF (transfer characteristics {transfer}, PQ/HLG) is not supported");
+    }
+    if meta.gain_map {
+        bail!("{fmt:?} with an HDR gain map is not supported (re-encoding would drop the HDR version)");
+    }
+    // A gray (or other non-RGB) profile can't tag the RGB images the lossy
+    // encoders write: browsers ignore it there and the tones shift, while the
+    // metric only color-manages RGB profiles and sees nothing. PNG can still
+    // be recompressed losslessly (oxipng keeps the color type and profile).
+    let non_rgb_icc = meta.icc.as_deref().is_some_and(crate::metric::icc_is_non_rgb);
+    if non_rgb_icc && fmt != Format::Png {
+        bail!("{fmt:?} with a non-RGB (e.g. grayscale) ICC profile is not supported");
+    }
     // Only the first frame is decoded, so lossy paths would drop animation.
     // Animated PNG can still be recompressed losslessly; others are skipped.
     if meta.animated && fmt != Format::Png {
@@ -105,7 +121,7 @@ pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Ve
     if !lossless_after {
         try_lossless(fmt, px, orig, meta, &mut candidates, &mut pool)?;
     }
-    let lossy = if meta.animated || st.lossless_only {
+    let lossy = if meta.animated || st.lossless_only || non_rgb_icc {
         vec![]
     } else {
         codecs::lossy_for(fmt, px, st.avif_speed, st.png_lossy)
@@ -136,6 +152,17 @@ pub fn optimize_one(path: &Path, st: &Settings) -> Result<(FileReport, Option<Ve
                 millis: 0,
             });
         }
+    }
+
+    // An encoder that failed at every setting says nothing about the file:
+    // with no other candidate, report the error instead of recording "kept".
+    if pool.is_empty()
+        && let Some(e) = candidates
+            .iter()
+            .filter(|c| !c.probes.is_empty() && c.probes.iter().all(|p| p.error.is_some()))
+            .find_map(|c| c.probes[0].error.as_ref().map(|e| format!("{}: {e}", c.codec)))
+    {
+        bail!("{e}");
     }
 
     pool.sort_by_key(|(_, _, d, _)| d.len());
@@ -176,8 +203,9 @@ fn try_lossless(
     candidates: &mut Vec<CandidateReport>,
     pool: &mut Pool,
 ) -> Result<()> {
+    // The encode runs inside `codecs::lossless`, so time the whole call.
+    let t = std::time::Instant::now();
     if let Some(r) = codecs::lossless(fmt, px, orig, meta) {
-        let t = std::time::Instant::now();
         let data = r?;
         candidates.push(CandidateReport {
             codec: "lossless",
@@ -199,19 +227,29 @@ pub fn is_image_path(p: &Path) -> bool {
 }
 
 /// Recursively collect image files, skipping hidden directories and node_modules.
+/// Symlinks are skipped: following them visits files twice (or endlessly, for
+/// a link cycle), and writing an optimized file through one would replace the
+/// link with a regular file.
 pub fn collect_images(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for e in std::fs::read_dir(dir)? {
-        let p = e?.path();
+        let e = e?;
+        let p = e.path();
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if p.is_dir() {
-            if !name.starts_with('.') && name != "node_modules" && name != "target" {
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            if !name.starts_with('.') && name != "node_modules" {
                 collect_images(&p, out)?;
             }
-        } else if is_image_path(&p) {
+        } else if ft.is_file() && is_image_path(&p) {
             out.push(p);
         }
     }
     Ok(())
+}
+
+/// A regular file, not a symlink (see `collect_images`).
+pub fn is_regular_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
 }
 
 /// Expand arguments: files as given, directories scanned recursively.
@@ -238,8 +276,8 @@ pub enum Item {
     TooSmall(String),
     /// Manifest says the content is already final.
     Final(Status),
-    /// Same content as an already-final file elsewhere.
-    Copy { from: String },
+    /// Same content as an already-final file elsewhere (its manifest entry).
+    Copy { from: String, entry: Entry },
     /// Written (bytes in `data`).
     Optimized { report: Box<FileReport>, data: Vec<u8> },
     /// Analyzed; not worth changing.
@@ -288,7 +326,7 @@ pub fn process(
                 if !force && in_repo {
                     match manifest.decide(key, &sha) {
                         Decision::Unchanged(s) => return Ok(Item::Final(s)),
-                        Decision::CopyOf(from) => return Ok(Item::Copy { from }),
+                        Decision::CopyOf(from, entry) => return Ok(Item::Copy { from, entry }),
                         Decision::Process => {}
                     }
                 }
@@ -341,7 +379,11 @@ pub fn record(manifest: &mut Manifest, results: &[FileResult]) {
                     },
                 );
             }
-            Item::Copy { from } => manifest.record_copy(&r.key, from),
+            // The entry found when deciding: `from` may have been re-recorded
+            // above (or be absent from a delta manifest).
+            Item::Copy { entry, .. } => {
+                manifest.files.insert(r.key.clone(), entry.clone());
+            }
             _ => {}
         }
     }

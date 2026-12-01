@@ -3,25 +3,64 @@ use crate::meta::Metadata;
 use crate::pixels::Pixels;
 use anyhow::{Result, bail};
 use libwebp_sys as w;
+use std::sync::Mutex;
 
-pub struct WebpLossy;
+/// Lossy WebP (method 5, sharp YUV). The sharp RGB -> YUV conversion doesn't
+/// depend on the quality and is about half of each encode, so it runs once per
+/// image and every probe encodes a copy of the converted picture (byte-identical
+/// to converting each time). An instance is meant for one image: the cached
+/// picture is reused only while `encode` gets the same pixel buffer.
+#[derive(Default)]
+pub struct WebpLossy {
+    yuv: Mutex<Option<Yuv>>,
+}
 
-fn encode(img: &Pixels, configure: impl FnOnce(&mut w::WebPConfig)) -> Result<Vec<u8>> {
+/// The source converted to YUVA, and the identity of the pixels it came from.
+struct Yuv {
+    pic: w::WebPPicture,
+    src: (*const u8, usize, usize, usize),
+}
+
+// SAFETY: the picture owns its buffers and is only used under the mutex.
+unsafe impl Send for Yuv {}
+
+impl Drop for Yuv {
+    fn drop(&mut self) {
+        unsafe { w::WebPPictureFree(&mut self.pic) }
+    }
+}
+
+fn source_id(img: &Pixels) -> (*const u8, usize, usize, usize) {
+    (img.rgba.as_ptr(), img.rgba.len(), img.width, img.height)
+}
+
+/// Import 8-bit RGBA as ARGB, so the YUV conversion happens inside libwebp and
+/// honors sharp YUV (importing straight to YUV silently ignores it).
+unsafe fn import(img: &Pixels) -> Result<w::WebPPicture> {
     unsafe {
-        let Ok(mut cfg) = w::WebPConfig::new() else { bail!("WebPConfigInit failed") };
-        configure(&mut cfg);
-        if w::WebPValidateConfig(&cfg) == 0 {
-            bail!("invalid WebP config");
-        }
         let Ok(mut pic) = w::WebPPicture::new() else { bail!("WebPPictureInit failed") };
-        // ARGB import so the YUV conversion happens inside WebPEncode and honors
-        // config.use_sharp_yuv (importing straight to YUV silently ignores it).
         pic.use_argb = 1;
         pic.width = img.width as i32;
         pic.height = img.height as i32;
         if w::WebPPictureImportRGBA(&mut pic, img.rgba.as_ptr(), (img.width * 4) as i32) == 0 {
+            w::WebPPictureFree(&mut pic);
             bail!("WebPPictureImportRGBA failed");
         }
+        Ok(pic)
+    }
+}
+
+/// Encode `pic` (consumed: freed before returning).
+unsafe fn encode_picture(mut pic: w::WebPPicture, configure: impl FnOnce(&mut w::WebPConfig)) -> Result<Vec<u8>> {
+    unsafe {
+        let cfg = w::WebPConfig::new().ok().map(|mut c| {
+            configure(&mut c);
+            c
+        });
+        let Some(cfg) = cfg.filter(|c| w::WebPValidateConfig(c) != 0) else {
+            w::WebPPictureFree(&mut pic);
+            bail!("invalid WebP config");
+        };
         let mut wr = std::mem::MaybeUninit::<w::WebPMemoryWriter>::uninit();
         w::WebPMemoryWriterInit(wr.as_mut_ptr());
         let mut wr = wr.assume_init();
@@ -39,6 +78,19 @@ fn encode(img: &Pixels, configure: impl FnOnce(&mut w::WebPConfig)) -> Result<Ve
     }
 }
 
+fn encode(img: &Pixels, configure: impl FnOnce(&mut w::WebPConfig)) -> Result<Vec<u8>> {
+    unsafe { encode_picture(import(img)?, configure) }
+}
+
+fn lossy_config(c: &mut w::WebPConfig, q: f32) {
+    c.quality = q;
+    // method 5 beat 4 at equal score; sharp YUV saves ~9% on 1× photos
+    // (A/B on a corpus of real original uploads).
+    c.method = 5;
+    c.use_sharp_yuv = 1;
+    c.alpha_quality = 100;
+}
+
 impl LossyCodec for WebpLossy {
     fn name(&self) -> &'static str {
         "webp"
@@ -50,14 +102,29 @@ impl LossyCodec for WebpLossy {
         75.0
     }
     fn encode(&self, img: &Pixels, q: f32, meta: &Metadata) -> Result<Vec<u8>> {
-        mux(encode(img, |c| {
-            c.quality = q;
-            // method 5 beat 4 at equal score; sharp YUV saves ~9% on 1× photos
-            // (A/B on a corpus of real original uploads).
-            c.method = 5;
-            c.use_sharp_yuv = 1;
-            c.alpha_quality = 100;
-        })?, meta)
+        let mut cache = self.yuv.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_none_or(|y| y.src != source_id(img)) {
+            *cache = None;
+            unsafe {
+                let mut pic = import(img)?;
+                // What WebPEncode does first with use_sharp_yuv = 1.
+                if w::WebPPictureSharpARGBToYUVA(&mut pic) == 0 {
+                    w::WebPPictureFree(&mut pic);
+                    bail!("WebPPictureSharpARGBToYUVA failed");
+                }
+                *cache = Some(Yuv { pic, src: source_id(img) });
+            }
+        }
+        let yuv = cache.as_ref().expect("filled above");
+        let data = unsafe {
+            // WebPEncode modifies its input (transparent-area cleanup): encode a copy.
+            let Ok(mut pic) = w::WebPPicture::new() else { bail!("WebPPictureInit failed") };
+            if w::WebPPictureCopy(&yuv.pic, &mut pic) == 0 {
+                bail!("WebPPictureCopy failed");
+            }
+            encode_picture(pic, |c| lossy_config(c, q))?
+        };
+        mux(data, meta)
     }
 }
 
@@ -153,4 +220,37 @@ pub fn is_lossless(data: &[u8]) -> bool {
         i += 8 + len + (len & 1);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(alpha: bool) -> Pixels {
+        let (w, h) = (97, 61);
+        let mut v = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let a = if alpha && (x + y) % 7 == 0 { (x * 3) as u8 } else { 255 };
+                v.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, ((x ^ y) * 4) as u8, a]);
+            }
+        }
+        Pixels::new(w, h, v)
+    }
+
+    #[test]
+    fn cached_conversion_is_byte_identical() {
+        for alpha in [false, true] {
+            let img = image(alpha);
+            let codec = WebpLossy::default();
+            for q in [75.0, 30.0, 90.0, 52.0] {
+                let fresh = encode(&img, |c| lossy_config(c, q)).unwrap();
+                assert_eq!(codec.encode(&img, q, &Default::default()).unwrap(), fresh, "alpha={alpha} q={q}");
+            }
+            // A different image through the same instance is converted afresh.
+            let other = image(!alpha);
+            let fresh = encode(&other, |c| lossy_config(c, 75.0)).unwrap();
+            assert_eq!(codec.encode(&other, 75.0, &Default::default()).unwrap(), fresh);
+        }
+    }
 }

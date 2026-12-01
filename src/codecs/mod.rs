@@ -48,7 +48,7 @@ pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32, png_lossy: bool) ->
         // images at target 80 (up to 1.8x larger); trying both saved 1.0% for
         // +64% search time.
         Format::Jpeg => vec![Box::new(jpeg::Jpegli { subsample: false })],
-        Format::Webp => vec![Box::new(webp::WebpLossy)],
+        Format::Webp => vec![Box::new(webp::WebpLossy::default())],
         Format::Avif => vec![Box::new(avif::Avif { speed: avif_speed })],
         Format::Png => {
             // Images that already fit a palette gain nothing from quantization
@@ -67,7 +67,7 @@ pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32, png_lossy: bool) ->
 pub fn calibre_baseline(fmt: Format, img: &Pixels, avif_speed: i32) -> Option<(Box<dyn LossyCodec>, f32)> {
     match fmt {
         Format::Jpeg => Some((Box::new(jpeg::Jpegli { subsample: true }), 85.0)),
-        Format::Webp => Some((Box::new(webp::WebpLossy), 85.0)),
+        Format::Webp => Some((Box::new(webp::WebpLossy::default()), 85.0)),
         Format::Avif => Some((Box::new(avif::Avif { speed: avif_speed }), 75.0)),
         Format::Png if img.count_colors(256) > 256 => Some((Box::new(png::Palette { dither: true }), 80.0)),
         _ => None,
@@ -117,7 +117,7 @@ mod tests {
             let codecs: Vec<Box<dyn LossyCodec>> = vec![
                 Box::new(jpeg::Jpegli { subsample: false }),
                 Box::new(jpeg::Jpegli { subsample: true }),
-                Box::new(webp::WebpLossy),
+                Box::new(webp::WebpLossy::default()),
                 Box::new(avif::Avif { speed: 9 }),
                 Box::new(png::Palette { dither: true }),
             ];
@@ -126,6 +126,26 @@ mod tests {
                 assert_meta_survives(&format!("{} o={o}", c.name()), &out, &m);
             }
         }
+    }
+
+    #[test]
+    fn avif_encodes_transparency() {
+        let img = test_image(true);
+        let out = avif::Avif { speed: 9 }.encode(&img, 70.0, &Default::default()).expect("AVIF with alpha");
+        let back = avif::decode(&out).unwrap();
+        assert!(back.has_alpha());
+        // Alpha is coded losslessly.
+        assert!(back.rgba.chunks_exact(4).zip(img.rgba.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+    }
+
+    #[test]
+    fn avif_keeps_color_signaling() {
+        let m = Metadata { cicp: Some([12, 13, 6]), ..Default::default() }; // Display P3, sRGB transfer
+        let out = avif::Avif { speed: 9 }.encode(&test_image(false), 80.0, &m).unwrap();
+        let got = meta::extract(&out, Format::Avif).unwrap().cicp.unwrap();
+        assert_eq!((got[0], got[1]), (12, 13), "primaries/transfer lost: {got:?}");
+        let plain = avif::Avif { speed: 9 }.encode(&test_image(false), 80.0, &Default::default()).unwrap();
+        assert_eq!(meta::extract(&plain, Format::Avif).unwrap().cicp.map(|c| (c[0], c[1])), Some((2, 2)));
     }
 
     #[test]
@@ -146,7 +166,7 @@ mod tests {
     #[test]
     fn webp_with_alpha_keeps_metadata() {
         let m = p3_meta(8);
-        let out = webp::WebpLossy.encode(&test_image(true), 80.0, &m).unwrap();
+        let out = webp::WebpLossy::default().encode(&test_image(true), 80.0, &m).unwrap();
         assert_meta_survives("webp+alpha", &out, &m);
         assert!(Pixels::decode(&out).unwrap().0.has_alpha());
         let out = webp::encode_lossless(&test_image(true), &m).unwrap();
@@ -220,3 +240,4 @@ mod tests {
         assert!(!meta::extract(&jpg, Format::Jpeg).unwrap().cmyk);
     }
 }
+

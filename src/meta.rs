@@ -24,6 +24,12 @@ pub struct Metadata {
     pub animated: bool,
     /// JPEG with 4 components (CMYK/YCCK).
     pub cmyk: bool,
+    /// AVIF color signaling (nclx): primaries, transfer characteristics,
+    /// matrix coefficients, as stored in the source.
+    pub cicp: Option<[u16; 3]>,
+    /// HDR gain map (Ultra HDR / ISO 21496-1 JPEG, AVIF `tmap`): only the SDR
+    /// base image is decoded, so re-encoding would drop the HDR rendition.
+    pub gain_map: bool,
 }
 
 pub const PNG_COLOR_CHUNKS: [[u8; 4]; 4] = [*b"sRGB", *b"gAMA", *b"cHRM", *b"cICP"];
@@ -117,6 +123,38 @@ pub(crate) fn jpeg_components(data: &[u8]) -> Option<u8> {
     None
 }
 
+/// True if the JPEG's primary image announces an HDR gain map: an ISO 21496-1
+/// APP2 block, or Adobe/Ultra HDR `hdrgm` XMP. (A bare MPF directory is not
+/// enough: cameras use it for previews.)
+pub(crate) fn jpeg_has_gain_map(data: &[u8]) -> bool {
+    const ISO: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+    const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    const HDRGM: &[u8] = b"http://ns.adobe.com/hdr-gain-map/1.0/";
+    let mut i = 2;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            return false;
+        }
+        let m = data[i + 1];
+        if m == 0xFF {
+            i += 1;
+            continue;
+        }
+        if m == 0xDA {
+            return false;
+        }
+        let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+        let body = data.get(i + 4..(i + 2 + len).min(data.len())).unwrap_or_default();
+        if (m == 0xE2 && body.starts_with(ISO))
+            || (m == 0xE1 && body.starts_with(XMP) && body.windows(HDRGM.len()).any(|w| w == HDRGM))
+        {
+            return true;
+        }
+        i += 2 + len;
+    }
+    false
+}
+
 /// GIF frame count (image descriptors), stopping at 2.
 fn gif_is_animated(data: &[u8]) -> bool {
     image::codecs::gif::GifDecoder::new(Cursor::new(data))
@@ -136,7 +174,10 @@ pub fn extract(data: &[u8], fmt: Format) -> Result<Metadata> {
     m.icc = dec.icc_profile().ok().flatten().filter(|p| !p.is_empty());
     m.orientation = dec.orientation().map(|o| o.to_exif()).unwrap_or(1);
     match fmt {
-        Format::Jpeg => m.cmyk = jpeg_components(data) == Some(4),
+        Format::Jpeg => {
+            m.cmyk = jpeg_components(data) == Some(4);
+            m.gain_map = jpeg_has_gain_map(data);
+        }
         Format::Png => {
             for (ty, body) in png_chunks(data) {
                 if &ty == b"IDAT" {
@@ -173,13 +214,23 @@ pub fn orientation_to_irot_imir(o: u8) -> (bool, u8, bool, u8) {
     }
 }
 
+/// Any irot/imir combination (not only the 8 canonical ones above) as an
+/// EXIF orientation, as libavif's avifImageIrotImirToExifOrientation does.
 pub fn irot_imir_to_orientation(irot: Option<u8>, imir: Option<u8>) -> u8 {
-    (1..=8)
-        .find(|&o| {
-            let (r, a, m, x) = orientation_to_irot_imir(o);
-            (if r { Some(a) } else { None }) == irot && (if m { Some(x) } else { None }) == imir
-        })
-        .unwrap_or(1)
+    match (irot.unwrap_or(0) & 3, imir) {
+        (0, None) => 1,
+        (0, Some(0)) => 4,
+        (0, Some(_)) => 2,
+        (1, None) => 8,
+        (1, Some(0)) => 5,
+        (1, Some(_)) => 7,
+        (2, None) => 3,
+        (2, Some(0)) => 2,
+        (2, Some(_)) => 4,
+        (_, None) => 6,
+        (_, Some(0)) => 7,
+        (_, Some(_)) => 5,
+    }
 }
 
 /// Write a PNG chunk (length, type, data, CRC).
@@ -234,6 +285,27 @@ mod tests {
             let back = irot_imir_to_orientation(r.then_some(a), m.then_some(x));
             assert_eq!(back, o);
         }
+        // Non-canonical but valid combinations (other encoders write them).
+        assert_eq!(irot_imir_to_orientation(Some(1), Some(1)), 7);
+        assert_eq!(irot_imir_to_orientation(Some(3), Some(1)), 5);
+        assert_eq!(irot_imir_to_orientation(Some(2), Some(0)), 2);
+        assert_eq!(irot_imir_to_orientation(Some(0), Some(0)), 4);
+    }
+
+    #[test]
+    fn detects_jpeg_gain_maps() {
+        let seg = |marker: u8, body: &[u8]| {
+            let mut v = vec![0xFF, marker];
+            v.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let jpeg = |segs: &[Vec<u8>]| [vec![0xFF, 0xD8], segs.concat(), vec![0xFF, 0xDA, 0, 2]].concat();
+        let xmp = |s: &str| [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), s.as_bytes()].concat();
+        let ultra = xmp(r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/>"#);
+        assert!(jpeg_has_gain_map(&jpeg(&[seg(0xE1, &ultra)])));
+        assert!(jpeg_has_gain_map(&jpeg(&[seg(0xE0, b"JFIF\0"), seg(0xE2, b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0")])));
+        assert!(!jpeg_has_gain_map(&jpeg(&[seg(0xE1, &xmp("<x:xmpmeta/>")), seg(0xE2, b"MPF\0II*\0")])));
     }
 
     #[test]

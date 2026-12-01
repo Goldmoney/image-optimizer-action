@@ -175,3 +175,28 @@ fn files_outside_root_are_optimized_but_not_recorded() {
     let m = std::fs::read_to_string(repo.path().join(".image-optimizer.lock.json")).unwrap();
     assert!(!m.contains("x.jpg"), "{m}");
 }
+
+#[test]
+fn moved_file_keeps_its_entry_when_a_new_file_takes_its_old_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_photo(&root.join("img/hero.jpg"), 1);
+    imgopt(root, &["optimize", "--in-place", "img"]);
+    // Move the optimized file away and put a new photo at the old path.
+    std::fs::rename(root.join("img/hero.jpg"), root.join("img/hero2.jpg")).unwrap();
+    write_photo(&root.join("img/hero.jpg"), 2);
+    let (out, err) = imgopt(root, &["optimize", "--in-place", "img"]);
+    assert!(err.contains("1 optimized") && out.contains("img/hero2.jpg  same content as img/hero.jpg"), "{err}\n{out}");
+    // Nothing is left to do: the moved file was recorded with its own content.
+    let (out, err) = imgopt(root, &["optimize", "--in-place", "img"]);
+    assert!(err.contains("0 optimized") && err.contains("2 already final"), "{err}\n{out}");
+}
+
+#[test]
+fn directories_named_target_are_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_photo(&root.join("public/target/a.jpg"), 1);
+    let (_, err) = imgopt(root, &["manifest", "init", "."]);
+    assert!(err.contains("adopted 1 files"), "{err}");
+}

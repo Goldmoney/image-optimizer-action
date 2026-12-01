@@ -43,6 +43,9 @@ pub struct Probe {
     pub bytes: usize,
     pub scores: Scores,
     pub pass: bool,
+    /// Set when the encoder (or decoder) failed at this setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub struct Outcome {
@@ -104,10 +107,14 @@ pub fn search(
 
     // Phase 2: verify the full-res floor on the winner; if it fails, search
     // upwards with the full constraint set. Phase-1 failures stay failures.
+    // Without a floor (CDN quality search) the check can't fail: skip it.
     if dpr > 1.0
+        && c.full_res_floor > f64::NEG_INFINITY
         && let Some((i, data)) = &st.best
     {
-        let s = reference.score(&codec.decode(data)?, None)?;
+        // Display-scale scores are known from phase 1: compute only full-res.
+        let mut s = st.probes[*i].scores;
+        s.full = reference.full_score(&codec.decode(data)?)?;
         st.probes[*i].scores = s;
         if c.margin(&s, dpr) < 0.0 {
             let start = st.probes[*i].q + codec.step();
@@ -146,19 +153,19 @@ fn run(
         }
         st.seen.push(q);
         // An encoder error at one setting counts as a failed probe, not a failed file.
-        let (data, scores, encode_ms, score_ms, m) = match evaluate(codec, img, meta, reference, q, full_gate) {
+        let (data, scores, encode_ms, score_ms, m, error) = match evaluate(codec, img, meta, reference, q, full_gate) {
             Ok((d, s, e, t)) => {
                 let m = c.margin(&s, dpr);
-                (d, s, e, t, m)
+                (d, s, e, t, m, None)
             }
             Err(e) => {
                 eprintln!("  {} q={q}: {e:#}", codec.name());
-                (Vec::new(), Scores { eff: f64::NAN, full: f64::NAN, butteraugli: None }, 0, 0, -1.0)
+                (Vec::new(), Scores { eff: f64::NAN, full: f64::NAN, butteraugli: None }, 0, 0, -1.0, Some(format!("{e:#}")))
             }
         };
         let pass = m >= 0.0;
         let bytes = data.len();
-        st.probes.push(Probe { q, encode_ms, score_ms, bytes, scores, pass });
+        st.probes.push(Probe { q, encode_ms, score_ms, bytes, scores, pass, error });
         if pass {
             if st.best.as_ref().is_none_or(|(_, b)| bytes < b.len()) {
                 st.best = Some((st.probes.len() - 1, data));

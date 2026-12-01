@@ -33,12 +33,21 @@ impl Format {
             [0x89, b'P', b'N', b'G', ..] => Some(Format::Png),
             [b'G', b'I', b'F', b'8', ..] => Some(Format::Gif),
             [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(Format::Webp),
-            [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f' | b's', ..] => {
-                Some(Format::Avif)
-            }
+            [_, _, _, _, b'f', b't', b'y', b'p', ..] if ftyp_has_avif_brand(data) => Some(Format::Avif),
             _ => None,
         }
     }
+}
+
+/// `avif`/`avis` as the ftyp box's major brand or among its compatible brands
+/// (MIAF files may use `mif1` or `miaf` as the major brand).
+fn ftyp_has_avif_brand(data: &[u8]) -> bool {
+    let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let Some(ftyp) = data.get(8..size.min(data.len())) else { return false };
+    // major brand, minor version, then compatible brands
+    let major = ftyp.get(..4).into_iter();
+    let compatible = ftyp.get(8..).unwrap_or_default().chunks_exact(4);
+    major.chain(compatible).any(|b| b == b"avif" || b == b"avis")
 }
 
 /// The image is below the 8×8 minimum the perceptual metrics need (e.g. a
@@ -112,12 +121,6 @@ impl Pixels {
         }
         Ok((px, fmt))
     }
-
-    pub fn load(path: &Path) -> Result<(Pixels, Format, Vec<u8>)> {
-        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let (px, fmt) = Pixels::decode(&data)?;
-        Ok((px, fmt, data))
-    }
 }
 
 impl Source {
@@ -130,5 +133,26 @@ impl Source {
     pub fn load(path: &Path) -> Result<Source> {
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         Source::from_bytes(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Format;
+
+    #[test]
+    fn sniffs_avif_by_compatible_brand() {
+        let ftyp = |major: &[u8; 4], compat: &[&[u8; 4]]| {
+            let mut v = ((16 + 4 * compat.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(b"ftyp");
+            v.extend_from_slice(major);
+            v.extend_from_slice(&[0, 0, 0, 0]);
+            compat.iter().for_each(|b| v.extend_from_slice(*b));
+            v
+        };
+        assert_eq!(Format::sniff(&ftyp(b"avif", &[b"mif1"])), Some(Format::Avif));
+        assert_eq!(Format::sniff(&ftyp(b"mif1", &[b"avif", b"miaf"])), Some(Format::Avif));
+        assert_eq!(Format::sniff(&ftyp(b"heic", &[b"mif1", b"heic"])), None);
+        assert_eq!(Format::sniff(&ftyp(b"mif1", &[])), None);
     }
 }

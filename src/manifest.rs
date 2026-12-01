@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_PATH: &str = ".image-optimizer.lock.json";
 const VERSION: u32 = 1;
@@ -76,8 +76,9 @@ pub struct Manifest {
 pub enum Decision {
     /// Content unchanged since we recorded it.
     Unchanged(Status),
-    /// Same content is recorded under another path (moved or copied).
-    CopyOf(String),
+    /// Same content is recorded under another path (moved or copied): that
+    /// path and its entry, as found before this run changed anything.
+    CopyOf(String, Entry),
     /// New or edited by a human: optimize it.
     Process,
 }
@@ -87,21 +88,32 @@ pub fn sha256_hex(data: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Absolute path with `.` and `..` resolved lexically (like `cd`, without
+/// resolving symlinks). `std::path::absolute` keeps `..`, so `--root ..` would
+/// otherwise never be a prefix of the files under it.
+fn normalized(path: &Path) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in std::path::absolute(path)?.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
 /// Repo-relative path with forward slashes; rejects paths outside `root`.
 pub fn key(root: &Path, path: &Path) -> Result<String> {
-    let abs = std::path::absolute(path)?;
-    let root = std::path::absolute(root)?;
+    let abs = normalized(path)?;
+    let root = normalized(root)?;
     let rel = abs.strip_prefix(&root).with_context(|| format!("{} is outside {}", path.display(), root.display()))?;
     let mut parts = Vec::new();
     for c in rel.components() {
         match c {
             Component::Normal(s) => parts.push(s.to_str().context("non-UTF-8 path")?.to_string()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.pop().is_none() {
-                    bail!("{} is outside the repository", path.display());
-                }
-            }
             _ => bail!("unexpected path component in {}", path.display()),
         }
     }
@@ -158,15 +170,8 @@ impl Manifest {
             return Decision::Unchanged(e.status);
         }
         match self.files.iter().find(|(_, e)| e.sha256 == sha256) {
-            Some((other, _)) => Decision::CopyOf(other.clone()),
+            Some((other, e)) => Decision::CopyOf(other.clone(), e.clone()),
             None => Decision::Process,
-        }
-    }
-
-    /// Record a moved/copied file under its new path with the same entry.
-    pub fn record_copy(&mut self, key: &str, from: &str) {
-        if let Some(e) = self.files.get(from).cloned() {
-            self.files.insert(key.to_string(), e);
         }
     }
 
@@ -181,13 +186,27 @@ impl Manifest {
 }
 
 /// Write via a temp file in the same directory + rename, so a crash never
-/// leaves a half-written image or manifest.
+/// leaves a half-written image or manifest. A symlink is written through (the
+/// link stays a link) and the file's permissions are kept.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = path.file_name().context("no file name")?.to_string_lossy();
-    let tmp = dir.join(format!(".{name}.imgopt-tmp"));
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?,
+        _ => path.to_path_buf(),
+    };
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = target.file_name().context("no file name")?.to_string_lossy();
+    // Unique per process and call: concurrent runs must not share a temp file.
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}-{seq}.imgopt-tmp", std::process::id()));
     std::fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    if let Ok(m) = std::fs::metadata(&target) {
+        let _ = std::fs::set_permissions(&tmp, m.permissions());
+    }
+    std::fs::rename(&tmp, &target).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replacing {}", target.display())
+    })?;
     Ok(())
 }
 
@@ -219,9 +238,10 @@ mod tests {
         m.files.insert("img/a.png".into(), entry("h1", Status::Optimized));
         assert_eq!(m.decide("img/a.png", "h1"), Decision::Unchanged(Status::Optimized));
         assert_eq!(m.decide("img/a.png", "h2"), Decision::Process); // edited
-        assert_eq!(m.decide("img/moved.png", "h1"), Decision::CopyOf("img/a.png".into()));
+        let Decision::CopyOf(from, e) = m.decide("img/moved.png", "h1") else { panic!("not a copy") };
+        assert_eq!((from.as_str(), &e), ("img/a.png", &m.files["img/a.png"]));
         assert_eq!(m.decide("img/new.png", "h3"), Decision::Process);
-        m.record_copy("img/moved.png", "img/a.png");
+        m.files.insert("img/moved.png".into(), e);
         assert_eq!(m.decide("img/moved.png", "h1"), Decision::Unchanged(Status::Optimized));
     }
 
@@ -232,6 +252,29 @@ mod tests {
         assert_eq!(key(root, Path::new("/repo/a/../c.png")).unwrap(), "c.png");
         assert!(key(root, Path::new("/elsewhere/c.png")).is_err());
         assert!(key(root, Path::new("/repo/../c.png")).is_err());
+        // A root given with `..` (run from a subdirectory with --root ..).
+        assert_eq!(key(Path::new("/repo/web/.."), Path::new("/repo/web/img/a.png")).unwrap(), "web/img/a.png");
+        assert_eq!(key(Path::new("/repo/./"), Path::new("/repo/web/./img/../a.png")).unwrap(), "web/a.png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_symlinks_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.png");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink("real.png", &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().filter(|e| {
+            e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".imgopt-tmp")
+        }).collect();
+        assert!(leftovers.is_empty());
     }
 
     #[test]

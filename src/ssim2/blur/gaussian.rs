@@ -8,6 +8,24 @@ mod consts {
 /// Cosine Functions" by Charalampidis [2016].
 pub struct RecursiveGaussian;
 
+/// imgopt: `f32::mul_add` compiles to a call into a runtime-dispatched `fmaf`
+/// unless the `fma` target feature is enabled, which also blocks
+/// vectorization; the hot loops are several times slower. They are compiled a
+/// second time with FMA enabled and picked at run time. Results are
+/// bit-identical: both paths compute the same correctly rounded fused
+/// multiply-add.
+#[inline]
+pub(crate) fn fma_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 impl RecursiveGaussian {
     #[cfg(all())] // upstream: feature = "rayon" (always on here)
     pub fn horizontal_pass(&self, input: &[f32], output: &mut [f32], width: usize) {
@@ -36,6 +54,22 @@ impl RecursiveGaussian {
     }
 
     fn horizontal_row(&self, input: &[f32], output: &mut [f32], width: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if fma_available() {
+            // SAFETY: the CPU supports FMA (checked above).
+            return unsafe { self.horizontal_row_fma(input, output, width) };
+        }
+        self.horizontal_row_impl(input, output, width);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    fn horizontal_row_fma(&self, input: &[f32], output: &mut [f32], width: usize) {
+        self.horizontal_row_impl(input, output, width);
+    }
+
+    #[inline(always)]
+    fn horizontal_row_impl(&self, input: &[f32], output: &mut [f32], width: usize) {
         let big_n = consts::RADIUS as isize;
         let mut prev_1 = 0f32;
         let mut prev_3 = 0f32;
@@ -99,6 +133,34 @@ impl RecursiveGaussian {
         width: usize,
         height: usize,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if fma_available() {
+            // SAFETY: the CPU supports FMA (checked above).
+            return unsafe { self.vertical_pass_chunked_fma::<J, K>(input, output, width, height) };
+        }
+        self.vertical_pass_chunked_impl::<J, K>(input, output, width, height);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    fn vertical_pass_chunked_fma<const J: usize, const K: usize>(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        width: usize,
+        height: usize,
+    ) {
+        self.vertical_pass_chunked_impl::<J, K>(input, output, width, height);
+    }
+
+    #[inline(always)]
+    fn vertical_pass_chunked_impl<const J: usize, const K: usize>(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        width: usize,
+        height: usize,
+    ) {
         assert!(J > K);
         assert!(K > 0);
 
@@ -122,6 +184,7 @@ impl RecursiveGaussian {
     }
 
     // Apply 1D vertical scan on COLUMNS elements at a time
+    #[inline(always)]
     pub fn vertical_pass<const COLUMNS: usize>(
         &self,
         input: &[f32],

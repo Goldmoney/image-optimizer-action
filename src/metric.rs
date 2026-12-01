@@ -89,6 +89,12 @@ pub fn icc_is_srgb_equivalent(icc: &[u8]) -> bool {
     src.iter().zip(&dst).all(|(a, b)| a.abs_diff(*b) <= 385)
 }
 
+/// True if the profile parses and describes something other than RGB (e.g. a
+/// grayscale profile such as Photoshop's "Dot Gain 20%").
+pub fn icc_is_non_rgb(icc: &[u8]) -> bool {
+    ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space != DataColorSpace::Rgb)
+}
+
 fn linear_lut16() -> &'static [f32] {
     static LUT: OnceLock<Vec<f32>> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -240,18 +246,63 @@ impl Reference {
         self.dpr
     }
 
+    fn scaled(&self) -> bool {
+        self.eff_w != self.width || self.eff_h != self.height
+    }
+
+    /// The full-resolution reference, built on first use.
+    fn full_ref<'a>(&self, v: &'a Variant) -> Result<&'a Ssim2Reference> {
+        if let Some(r) = v.full_ref.get() {
+            return Ok(r);
+        }
+        let built = reference(v.full.clone().expect("kept when scaled"), self.width, self.height)?;
+        Ok(v.full_ref.get_or_init(|| built))
+    }
+
+    /// The full-resolution score alone, for a candidate whose display-scale
+    /// scores are already known (the search's floor check). Same value as
+    /// `score(cand, None).full`.
+    pub fn full_score(&self, cand: &Pixels) -> Result<f64> {
+        if !self.scaled() {
+            return Ok(self.score(cand, None)?.full);
+        }
+        if cand.width != self.width || cand.height != self.height {
+            return Err(anyhow!("candidate dimensions differ from original"));
+        }
+        let mut full = f64::INFINITY;
+        for v in &self.variants {
+            let lin = linearize(cand, v.bg, self.cm.as_deref());
+            let f = self.full_ref(v)?.compare(linear(lin, self.width, self.height)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
+            full = full.min(f);
+        }
+        Ok(full)
+    }
+
     /// `full_gate`: only compute the (expensive) full-res score if the
     /// effective score reaches this value; otherwise `full` is NaN. Pass None
-    /// to always compute it.
+    /// to always compute it. The candidate is assumed to carry the original's
+    /// ICC profile (true for everything imgopt encodes).
     pub fn score(&self, cand: &Pixels, full_gate: Option<f64>) -> Result<Scores> {
+        self.score_with(cand, self.cm.as_deref(), full_gate)
+    }
+
+    /// Score a file written by another tool, through its own ICC profile
+    /// (`None`: untagged, i.e. sRGB) rather than the original's: a converted
+    /// and stripped copy must not be pushed through the original's profile.
+    pub fn score_foreign(&self, cand: &Pixels, cand_icc: Option<&[u8]>, full_gate: Option<f64>) -> Result<Scores> {
+        let cm = icc_to_srgb(cand_icc);
+        self.score_with(cand, cm.as_deref(), full_gate)
+    }
+
+    fn score_with(&self, cand: &Pixels, cm: Option<&Transform16BitExecutor>, full_gate: Option<f64>) -> Result<Scores> {
         if cand.width != self.width || cand.height != self.height {
             return Err(anyhow!("candidate dimensions differ from original"));
         }
         let mut s = Scores { eff: f64::INFINITY, full: f64::INFINITY, butteraugli: None };
-        let scaled = self.eff_w != self.width || self.eff_h != self.height;
+        let scaled = self.scaled();
         let mut fulls = Vec::new();
         for v in &self.variants {
-            let full = linearize(cand, v.bg, self.cm.as_deref());
+            let full = linearize(cand, v.bg, cm);
             let eff = resample_area(&full, self.width, self.height, self.eff_w, self.eff_h);
             let flat_for_butter: Option<Vec<f32>> = v.butter.as_ref().map(|_| eff.iter().flatten().copied().collect());
             let e = v.eff_ref.compare(linear(eff, self.eff_w, self.eff_h)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
@@ -269,14 +320,7 @@ impl Reference {
             s.full = s.eff;
         } else if full_gate.is_none_or(|g| s.eff >= g) {
             for (v, full) in fulls {
-                let r = match v.full_ref.get() {
-                    Some(r) => r,
-                    None => {
-                        let built = reference(v.full.clone().expect("kept when scaled"), self.width, self.height)?;
-                        v.full_ref.get_or_init(|| built)
-                    }
-                };
-                let f = r.compare(linear(full, self.width, self.height)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
+                let f = self.full_ref(v)?.compare(linear(full, self.width, self.height)?).map_err(|e| anyhow!("ssimulacra2: {e:?}"))?;
                 s.full = s.full.min(f);
             }
         } else {
@@ -295,6 +339,21 @@ mod tests {
         let src = vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]];
         let out = resample_area(&src, 2, 2, 1, 1);
         assert!((out[0][0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn full_score_matches_score() {
+        let orig = gradient(48, 40);
+        let mut cand = orig.clone();
+        for (i, v) in cand.rgba.iter_mut().enumerate() {
+            if i % 4 != 3 && i % 13 == 0 {
+                *v = v.saturating_add(9);
+            }
+        }
+        for dpr in [1.0, 2.0] {
+            let r = Reference::new(&orig, dpr, false, None).unwrap();
+            assert_eq!(r.full_score(&cand).unwrap().to_bits(), r.score(&cand, None).unwrap().full.to_bits(), "dpr {dpr}");
+        }
     }
 
     #[test]
