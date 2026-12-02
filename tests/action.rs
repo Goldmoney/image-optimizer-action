@@ -420,16 +420,68 @@ fn renamed_image_in_pr_is_recorded_under_its_new_path() {
     {
         let mut s = st.lock().unwrap();
         s.head_manifest = Some(manifest.clone().into_bytes());
-        s.pr_files = vec![json!({ "filename": "img/renamed@2x.jpg", "status": "renamed" })];
+        s.pr_files = vec![json!({ "filename": "img/renamed@2x.jpg", "status": "renamed", "previous_filename": "img/hero@2x.jpg" })];
         s.tree.clear();
     }
     let r = run_action(&ws, &api, "pull_request", pr_event("acme/site"), &[]);
     let s = st.lock().unwrap();
     assert_eq!(s.tree.keys().collect::<Vec<_>>(), [".image-optimizer.lock.json"], "only the manifest changes: {}", r.summary);
     let m = String::from_utf8(s.blobs[&s.tree[".image-optimizer.lock.json"]].clone()).unwrap();
-    let line = |k: &str| m.lines().find(|l| l.contains(&format!("\"{k}\""))).map(|l| l.split_once(": ").unwrap().1.trim_end_matches(',').to_string());
-    assert_eq!(line("img/renamed@2x.jpg"), line("img/hero@2x.jpg"), "{m}");
-    assert!(line("img/renamed@2x.jpg").is_some(), "{m}");
+    let line = |m: &str, k: &str| m.lines().find(|l| l.contains(&format!("\"{k}\""))).map(|l| l.split_once(": ").unwrap().1.trim_end_matches(',').to_string());
+    assert_eq!(line(&m, "img/renamed@2x.jpg"), line(&manifest, "img/hero@2x.jpg"), "{m}");
+    assert!(line(&m, "img/renamed@2x.jpg").is_some(), "{m}");
+    assert!(line(&m, "img/hero@2x.jpg").is_none(), "the old path's entry goes with the rename: {m}");
+}
+
+#[test]
+fn pr_that_only_deletes_an_image_drops_its_manifest_entry() {
+    let (_d, ws) = workspace();
+    let (api, st) = mock(&ws);
+    // A full run records both images.
+    run_action(&ws, &api, "workflow_dispatch", json!({ "repository": { "default_branch": "main" } }), &[]);
+    let manifest = {
+        let s = st.lock().unwrap();
+        String::from_utf8(s.blobs[&s.tree[".image-optimizer.lock.json"]].clone()).unwrap()
+    };
+    assert!(manifest.contains("\"img/other.jpg\""), "{manifest}");
+    // A PR deletes img/other.jpg and nothing else.
+    std::fs::remove_file(ws.join("img/other.jpg")).unwrap();
+    std::fs::write(ws.join(".image-optimizer.lock.json"), &manifest).unwrap();
+    {
+        let mut s = st.lock().unwrap();
+        s.head_manifest = Some(manifest.clone().into_bytes());
+        s.pr_files = vec![json!({ "filename": "img/other.jpg", "status": "removed" })];
+        s.tree.clear();
+        s.refs.insert("feature/new-hero".into(), "headsha".into());
+    }
+    let r = run_action(&ws, &api, "pull_request", pr_event("acme/site"), &[]);
+    let s = st.lock().unwrap();
+    assert_eq!(s.tree.keys().collect::<Vec<_>>(), [".image-optimizer.lock.json"], "{}", r.stdout);
+    let m = String::from_utf8(s.blobs[&s.tree[".image-optimizer.lock.json"]].clone()).unwrap();
+    assert!(!m.contains("\"img/other.jpg\"") && m.contains("\"img/hero@2x.jpg\""), "{m}");
+    assert!(r.outputs.contains("committed=true"), "{}", r.outputs);
+}
+
+#[test]
+fn full_run_drops_entries_for_images_no_longer_in_the_repository() {
+    let (_d, ws) = workspace();
+    let (api, st) = mock(&ws);
+    run_action(&ws, &api, "workflow_dispatch", json!({ "repository": { "default_branch": "main" } }), &[]);
+    // Merge the bot's PR into the checkout, then delete an image without the action.
+    {
+        let s = st.lock().unwrap();
+        for (path, sha) in &s.tree {
+            std::fs::write(ws.join(path), &s.blobs[sha]).unwrap();
+        }
+    }
+    std::fs::remove_file(ws.join("img/other.jpg")).unwrap();
+    st.lock().unwrap().tree.clear();
+    let r = run_action(&ws, &api, "workflow_dispatch", json!({ "repository": { "default_branch": "main" } }), &[]);
+    let s = st.lock().unwrap();
+    assert_eq!(s.tree.keys().collect::<Vec<_>>(), [".image-optimizer.lock.json"], "{}", r.stdout);
+    let m = String::from_utf8(s.blobs[&s.tree[".image-optimizer.lock.json"]].clone()).unwrap();
+    assert!(!m.contains("\"img/other.jpg\"") && m.contains("\"img/hero@2x.jpg\""), "{m}");
+    assert!(r.summary.contains("drops 1 manifest entry for images no longer in the repository"), "{}", r.summary);
 }
 
 #[test]

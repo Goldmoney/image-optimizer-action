@@ -159,13 +159,22 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
     let head_repo = pr["head"]["repo"]["full_name"].as_str().unwrap_or("");
     let fork = head_repo != ctx.gh.repo;
 
+    let pr_files = ctx.gh.paginate(&ctx.gh.repo_path(&format!("pulls/{number}/files?per_page=100")), 30)?;
+    // Paths the PR takes away (deleted, or renamed from): their manifest
+    // entries go in the same commit, so the diff shows the cleanup.
+    let removed: Vec<&str> = pr_files
+        .iter()
+        .filter_map(|f| match f["status"].as_str() {
+            Some("removed") => f["filename"].as_str(),
+            Some("renamed") => f["previous_filename"].as_str(),
+            _ => None,
+        })
+        .collect();
     let candidates: Vec<PathBuf> = if ctx.inp.scope == Scope::All {
         scan(ctx)?
     } else {
         // Files the PR adds or changes (added, modified, renamed, copied).
-        let files: Vec<PathBuf> = ctx
-            .gh
-            .paginate(&ctx.gh.repo_path(&format!("pulls/{number}/files?per_page=100")), 30)?
+        let files: Vec<PathBuf> = pr_files
             .iter()
             .filter(|f| f["status"].as_str() != Some("removed"))
             .filter_map(|f| f["filename"].as_str())
@@ -177,7 +186,7 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
     };
     // Results are committed on top of the PR head, not of the checkout (a
     // merge commit by default, the base branch under pull_request_target).
-    let (files, tree) = committed_files(ctx, candidates, head_sha)?;
+    let (files, tree, _) = committed_files(ctx, candidates, head_sha)?;
     let results = optimize(ctx, &files);
     log_results(&results);
 
@@ -187,8 +196,12 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
 
     let mut note: Option<String> = None;
     let mut committed = None;
-    if delta.files.is_empty() {
+    // Removals alone can't be judged against the checkout's manifest (the
+    // merge commit's); only the head's says whether an entry is there.
+    if delta.files.is_empty() && removed.is_empty() {
         // Nothing new to record.
+    } else if delta.files.is_empty() && (fork || !ctx.inp.commit) {
+        // Only stale entries, which a later run can drop: not worth a note.
     } else if fork {
         note = Some(format!(
             "This pull request comes from a fork, so the action can't push to it. To apply these results, run \
@@ -199,7 +212,15 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         note = Some(COMMITS_DISABLED.into());
     } else {
         let mut head_manifest = read_manifest_at(ctx, head_sha)?;
+        let before = head_manifest.files.clone();
+        let dropped = head_manifest.retain(|k| !removed.contains(&k));
+        if !dropped.is_empty() {
+            println!("Dropping {} for images the pull request removes", entries(dropped.len()));
+        }
         head_manifest.files.extend(delta.files);
+        if head_manifest.files == before {
+            return finish_pr(ctx, number, fork, &results, None, None);
+        }
         let manifest_bytes = head_manifest.to_string().into_bytes();
         let mut files = changed.clone();
         files.push((ctx.manifest_rel.as_str(), manifest_bytes.as_slice()));
@@ -229,15 +250,27 @@ fn pr_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         }
     }
 
+    finish_pr(ctx, number, fork, &results, note.as_deref(), committed.as_deref())
+}
+
+/// Report a pull-request run: job summary, sticky comment, outputs.
+fn finish_pr(
+    ctx: &Ctx,
+    number: u64,
+    fork: bool,
+    results: &[FileResult],
+    note: Option<&str>,
+    committed: Option<&str>,
+) -> Result<()> {
     let md = report::markdown(
-        &results,
-        &report::Context { target: shown_target(ctx), note: note.as_deref(), applied: committed.is_some() },
+        results,
+        &report::Context { target: shown_target(ctx), note, applied: committed.is_some() },
     );
     write_summary(&md)?;
     if ctx.inp.comment && !results.iter().all(|r| matches!(r.item, Item::Ignored)) {
         upsert_comment(ctx, number, &md, fork);
     }
-    write_outputs(&results, committed.as_deref(), None)
+    write_outputs(results, committed, None)
 }
 
 fn full_flow(ctx: &Ctx, event: &Value) -> Result<()> {
@@ -269,11 +302,20 @@ fn full_flow(ctx: &Ctx, event: &Value) -> Result<()> {
         }
     }
 
-    let (files, tree) = committed_files(ctx, scan(ctx)?, &base_sha)?;
+    let (files, tree, tracked) = committed_files(ctx, scan(ctx)?, &base_sha)?;
     let results = optimize(ctx, &files);
     log_results(&results);
 
     let mut manifest = ctx.manifest.clone();
+    // Entries for images no longer in the repository (deleted by hand, or in
+    // a fork's pull request, which the action can't commit to).
+    let dropped = match &tracked {
+        Some(tracked) => manifest.retain(|k| tracked.contains(k)),
+        None => Vec::new(),
+    };
+    if !dropped.is_empty() {
+        println!("Dropping {} for images no longer in the repository", entries(dropped.len()));
+    }
     run::record(&mut manifest, &results);
     let changed = changed_files(&results);
     let manifest_changed = manifest.files != ctx.manifest.files;
@@ -316,9 +358,13 @@ fn full_flow(ctx: &Ctx, event: &Value) -> Result<()> {
                 )?,
         };
         pr_url = pr["html_url"].as_str().map(str::to_string);
+        let cleanup = match dropped.len() {
+            0 => String::new(),
+            n => format!(" It also drops {} for images no longer in the repository.", entries(n)),
+        };
         note = Some(match &pr_url {
-            Some(u) => format!("Opened/updated {u} with the changes."),
-            None => format!("Pushed the changes to `{branch}`."),
+            Some(u) => format!("Opened/updated {u} with the changes.{cleanup}"),
+            None => format!("Pushed the changes to `{branch}`.{cleanup}"),
         });
     }
     let md = report::markdown(
@@ -343,6 +389,11 @@ fn changed_files(results: &[FileResult]) -> Vec<(&str, &[u8])> {
 }
 
 const COMMITS_DISABLED: &str = "Commits are disabled (`commit: false`); nothing was changed.";
+
+/// "1 manifest entry", "3 manifest entries".
+fn entries(n: usize) -> String {
+    format!("{n} manifest entr{}", if n == 1 { "y" } else { "ies" })
+}
 
 /// Abbreviated commit id for messages.
 fn short(sha: &str) -> &str {
@@ -373,14 +424,27 @@ fn tree_of(ctx: &Ctx, commit: &str) -> Result<String> {
 /// generated files, symlinks, Git LFS files (pointers, or their downloaded
 /// content), and files a different checkout holds in another version (e.g.
 /// the base branch's, under `pull_request_target` or for a PR branch that is
-/// behind its base). Also returns the commit's tree.
-fn committed_files(ctx: &Ctx, files: Vec<PathBuf>, commit: &str) -> Result<(Vec<PathBuf>, String)> {
+/// behind its base). Also returns the commit's tree, and every path in it
+/// (None when the listing is truncated).
+#[allow(clippy::type_complexity)]
+fn committed_files(
+    ctx: &Ctx,
+    files: Vec<PathBuf>,
+    commit: &str,
+) -> Result<(Vec<PathBuf>, String, Option<std::collections::HashSet<String>>)> {
     let tree = tree_of(ctx, commit)?;
     let listing = ctx.gh.get(&ctx.gh.repo_path(&format!("git/trees/{tree}?recursive=1")))?;
     if listing["truncated"].as_bool() == Some(true) {
         println!("::warning::The repository tree is too large to list, so the checkout can't be compared with {commit}");
-        return Ok((files, tree));
+        return Ok((files, tree, None));
     }
+    let tracked: std::collections::HashSet<String> = listing["tree"]
+        .as_array()
+        .context("tree listing without entries")?
+        .iter()
+        .filter(|e| e["type"] == "blob")
+        .filter_map(|e| e["path"].as_str().map(str::to_string))
+        .collect();
     // Regular files only: symlinks (120000) and submodules are left alone.
     let blobs: std::collections::HashMap<&str, &str> = listing["tree"]
         .as_array()
@@ -427,7 +491,7 @@ fn committed_files(ctx: &Ctx, files: Vec<PathBuf>, commit: &str) -> Result<(Vec<
             list(&differ)
         );
     }
-    Ok((keep, tree))
+    Ok((keep, tree, Some(tracked)))
 }
 
 /// Git's object id for a blob with this content.

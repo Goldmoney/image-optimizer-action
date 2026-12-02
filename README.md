@@ -141,6 +141,11 @@ keep. A file is processed only if its content is not recorded:
 One entry per line, sorted by path, so PRs touching different images merge
 cleanly. A conflicted manifest fails loudly instead of being guessed at.
 
+The action keeps the manifest free of deleted images: a pull request run
+drops the entries for files the PR deletes or renames (in the same commit
+as its results), and a full run drops every entry whose file is not in the
+commit it optimizes. Locally, `manifest prune` does the same.
+
 ```sh
 imgopt optimize --in-place assets/          # optimize + update manifest
 imgopt manifest init .                      # adopt a repo's existing images as-is

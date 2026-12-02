@@ -182,7 +182,12 @@ impl Manifest {
 
     /// Drop entries whose file no longer exists under `root`.
     pub fn prune(&mut self, root: &Path) -> Vec<String> {
-        let gone: Vec<String> = self.files.keys().filter(|k| !root.join(k).is_file()).cloned().collect();
+        self.retain(|k| root.join(k).is_file())
+    }
+
+    /// Keep only the entries `keep` accepts; returns the keys dropped.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) -> Vec<String> {
+        let gone: Vec<String> = self.files.keys().filter(|k| !keep(k)).cloned().collect();
         for k in &gone {
             self.files.remove(k);
         }
