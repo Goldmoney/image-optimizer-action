@@ -67,9 +67,11 @@ pub fn lossy_for(fmt: Format, img: &Pixels, avif_speed: i32, png_lossy: bool) ->
         Format::Webp => vec![Box::new(webp::WebpLossy::default())],
         Format::Avif => vec![Box::new(avif::Avif { speed: avif_speed })],
         Format::Png => {
-            // Images that already fit a palette gain nothing from quantization
-            // except risk; tiny images aren't worth it either.
-            if !png_lossy || img.count_colors(256) <= 256 || img.width * img.height < 64 * 64 {
+            // Also for images that already fit a palette: libimagequant uses the
+            // fewest colors that meet the quality, so a 254-color image can drop
+            // to far fewer (measured, 11.1 KB lossless vs 4.3 KB at a score of
+            // 90). The target keeps it honest. Tiny images aren't worth it.
+            if !png_lossy || img.width * img.height < 64 * 64 {
                 vec![]
             } else {
                 vec![Box::new(png::Palette::new(true)), Box::new(png::Palette::new(false))]
