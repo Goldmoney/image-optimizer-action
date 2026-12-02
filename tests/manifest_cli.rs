@@ -190,3 +190,22 @@ fn directories_named_target_are_scanned() {
     let (_, err) = imgopt(root, &["manifest", "init", "."]);
     assert!(err.contains("adopted 1 files"), "{err}");
 }
+
+#[test]
+fn out_dir_holds_every_input_not_just_the_optimized_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_photo(&root.join("img/a.jpg"), 1);
+    write_photo(&root.join("img/b.jpg"), 2);
+    let out = root.join("out");
+
+    // A stale file from an earlier run, at a path this run keeps as it is.
+    std::fs::create_dir_all(out.join("img")).unwrap();
+    std::fs::write(out.join("img/b.jpg"), b"stale").unwrap();
+
+    // Demanding savings no encode reaches: both are kept, and must still be mirrored.
+    let (_, err) = imgopt(root, &["optimize", "--out-dir", "out", "--min-savings-pct", "99", "img"]);
+    assert!(err.contains("2 kept"), "{err}");
+    assert_eq!(read(&out.join("img/a.jpg")), read(&root.join("img/a.jpg")));
+    assert_eq!(read(&out.join("img/b.jpg")), read(&root.join("img/b.jpg")));
+}

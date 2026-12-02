@@ -159,7 +159,7 @@ are not recompressed again.
 . ./dev-env.sh            # local spike only: links a no-nasm libaom build
 cargo build --release
 ./target/release/imgopt optimize img/*.jpg --target 80            # dry run
-./target/release/imgopt optimize img/*.jpg --out-dir /tmp/out     # write copies
+./target/release/imgopt optimize img/*.jpg --out-dir /tmp/out     # write the result (unchanged files copied)
 ./target/release/imgopt score original.png candidate.jpg --dpr 2
 ./target/release/imgopt bench corpus --targets 70,75,80,85,90 --out bench.jsonl
 python3 -I scripts/analyze.py bench.jsonl

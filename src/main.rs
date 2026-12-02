@@ -157,7 +157,9 @@ enum Cmd {
         files: Vec<PathBuf>,
         #[command(flatten)]
         opts: Opts,
-        /// Write optimized files here (mirroring file names). Originals are never touched.
+        /// Write the result here, mirroring paths: optimized files, and a copy of every
+        /// other input as it is, so the directory is what the repository would hold
+        /// afterwards. Originals are never touched.
         #[arg(long, conflicts_with = "in_place")]
         out_dir: Option<PathBuf>,
         /// Replace files in place and update the manifest.
@@ -268,9 +270,15 @@ fn run_optimize(
     // replaced files unrecorded, or the next run would recompress them.
     let mut write_error = None;
     for r in &results {
-        let Item::Optimized { data, .. } = &r.item else { continue };
+        let data = match &r.item {
+            Item::Optimized { data, .. } => Some(data),
+            _ if in_place => continue,
+            // Everything else stays as it is: copy it, so a file kept now is
+            // never left behind as an earlier run's output.
+            _ => None,
+        };
         let written = if in_place {
-            manifest::write_atomic(&r.path, data)
+            manifest::write_atomic(&r.path, data.expect("optimized"))
         } else if let Some(dir) = &out_dir {
             // Mirror the path relative to --root (files outside it: name only).
             let rel = if r.in_repo { Some(PathBuf::from(&r.key)) } else { r.path.file_name().map(PathBuf::from) };
@@ -279,7 +287,10 @@ fn run_optimize(
                     let dst = dir.join(rel);
                     dst.parent()
                         .map_or(Ok(()), std::fs::create_dir_all)
-                        .and_then(|_| std::fs::write(&dst, data))
+                        .and_then(|_| match data {
+                            Some(d) => std::fs::write(&dst, d),
+                            None => std::fs::copy(&r.path, &dst).map(|_| ()),
+                        })
                         .with_context(|| format!("writing {}", dst.display()))
                 }
                 None => Err(anyhow::anyhow!("no file name")),
