@@ -26,7 +26,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       # libaom and libavif build from the crates' vendored sources; nasm gives
       # libaom its SIMD code (several times faster AVIF than the generic C build).
@@ -52,7 +52,7 @@ jobs:
           cp target/release/imgopt LICENSE README.md "$dir/"
           tar -czf "$dir.tar.gz" "$dir"
           shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: imgopt-${{ matrix.name }}
           path: imgopt-${{ matrix.name }}.tar.gz*
@@ -64,7 +64,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
       - name: Publish
