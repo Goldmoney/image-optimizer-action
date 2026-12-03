@@ -1,0 +1,73 @@
+# Builds imgopt for each platform and, for a `v*` tag, publishes the archives
+# as a GitHub release. Run it by hand (workflow_dispatch) to check the builds
+# without releasing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 for glibc 2.35, so the binary also runs on older distributions.
+          - { name: linux-x64, os: ubuntu-22.04 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm }
+          - { name: macos-arm64, os: macos-15 }
+          - { name: macos-x64, os: macos-15-intel }
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v5
+
+      # libaom and libavif build from the crates' vendored sources; nasm gives
+      # libaom its SIMD code (several times faster AVIF than the generic C build).
+      - name: Build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake nasm ninja-build
+      - name: Build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install nasm ninja
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          dir="imgopt-${{ matrix.name }}"
+          mkdir "$dir"
+          cp target/release/imgopt LICENSE README.md "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+          shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: imgopt-${{ matrix.name }}
+          path: imgopt-${{ matrix.name }}.tar.gz*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" imgopt-*.tar.gz* --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag
