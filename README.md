@@ -65,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: OWNER/image-optimizer-action@v1
+      - uses: Goldmoney/image-optimizer-action@v1
 ```
 
 | event | images | result |

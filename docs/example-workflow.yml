@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: OWNER/image-optimizer-action@v1   # replace OWNER once published
+      - uses: Goldmoney/image-optimizer-action@v1
         # with:
         #   target: 75             # override the config for this run
         #   commit: false          # report only
