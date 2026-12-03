@@ -1,4 +1,4 @@
-# imgopt — perceptual image optimizer (spike)
+# imgopt — perceptual image optimizer
 
 Instead of a fixed encoder quality, `imgopt` searches per image for the
 **smallest file whose SSIMULACRA2 score meets a target**, measured at the size
@@ -6,8 +6,8 @@ the image is actually displayed (`@2x`/`@3x` assets are scored after a
 linear-light downscale by their DPR, with a full-resolution floor as a safety
 net).
 
-Status: core CLI with metadata handling, manifest and config. The GitHub
-Action wrapper and GIF support come next.
+Status: CLI and GitHub Action, with metadata handling, manifest and config.
+GIF files are not optimized yet.
 
 ## Pipeline per file
 
@@ -161,8 +161,7 @@ are not recompressed again.
 ## Usage
 
 ```sh
-. ./dev-env.sh            # local spike only: links a no-nasm libaom build
-cargo build --release
+cargo build --release    # needs cmake, nasm and ninja: libaom and libavif build from source
 ./target/release/imgopt optimize img/*.jpg --target 80            # dry run
 ./target/release/imgopt optimize img/*.jpg --out-dir /tmp/out     # write the result (unchanged files copied)
 ./target/release/imgopt score original.png candidate.jpg --dpr 2
@@ -196,9 +195,10 @@ becomes a library call that blocks vectorization (2–3× slower scoring). Both
 are bit-identical to the upstream function (tested; FMA is exactly rounded
 either way).
 
-## Licensing note
+## License
 
-`imagequant` (libimagequant) is GPL-3.0-or-later. Everything else linked is
-permissive (jpegli BSD-3, libwebp BSD-3, libavif BSD-2, libaom BSD-2,
-oxipng MIT, ssimulacra2 BSD-2, butteraugli BSD-3). Shipping a permissive
-action means running `pngquant` as a separate binary instead of linking.
+GPL-3.0-or-later (see LICENSE), because `imagequant` (libimagequant), linked
+for lossy PNG, is GPL-3.0-or-later. Everything else linked is permissive
+(jpegli BSD-3, libwebp BSD-3, libavif BSD-2, libaom BSD-2, oxipng MIT,
+ssimulacra2 BSD-2, butteraugli BSD-3). Images processed with imgopt carry no
+license terms from it.
