@@ -160,8 +160,22 @@ are not recompressed again.
 
 ## Usage
 
+On FreeBSD 15.x, download `imgopt-freebsd-15-amd64.tar.gz` or
+`imgopt-freebsd-15-arm64.tar.gz` and its matching `.sha256` file from
+[Releases](https://github.com/Goldmoney/image-optimizer-action/releases).
+
 ```sh
-cargo build --release    # needs cmake, nasm and ninja: libaom and libavif build from source
+dir="imgopt-freebsd-15-$(uname -m)"
+sha256sum -c "$dir.tar.gz.sha256"
+tar -xzf "$dir.tar.gz"
+"./$dir/imgopt" --help
+```
+
+To build from source on FreeBSD, run `pkg install rust cmake-core ninja gmake perl5`
+first. On amd64, also install `nasm`.
+
+```sh
+cargo build --release    # needs cmake, ninja and (on x86_64) nasm for libaom and libavif
 ./target/release/imgopt optimize img/*.jpg --target 80            # dry run
 ./target/release/imgopt optimize img/*.jpg --out-dir /tmp/out     # write the result (unchanged files copied)
 ./target/release/imgopt score original.png candidate.jpg --dpr 2

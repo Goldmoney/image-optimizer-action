@@ -1,0 +1,2 @@
+[env]
+CMAKE_TOOLCHAIN_FILE_aarch64_unknown_freebsd = { value = ".cargo/freebsd-arm64.cmake", relative = true }
